@@ -58,24 +58,17 @@ class GatewayHttpTests(base.DingTalkHttpTests):
         self.assertEqual(self.remote('GET','/api/dashboard')[0],401)
         self.assertEqual(self.remote('GET','/')[0],200)
 
-    def test_public_login_adds_secure_cookie_and_preserves_employee_role(self):
-        status,headers,body=self.remote('POST','/api/login',{'username':'exampleuser','password':base.PASSWORD})
-        self.assertEqual(status,200,body)
-        self.assertTrue(self.cookies(headers)['dino_session']['secure'])
-        self.assertIn('HttpOnly',str(headers));self.assertIn('SameSite=Strict',str(headers))
-        cookie='dino_session='+self.cookies(headers)['dino_session'].value
-        _,_,body=self.remote('GET','/api/me',cookie=cookie)
-        data=json.loads(body)
-        self.assertEqual(data['lan_url'],ORIGIN)
-        self.assertEqual(data['user']['username'],'exampleuser')
-        self.assertFalse(data['user']['permissions']['manage_all'])
+    def test_public_password_login_is_closed(self):
+        status,headers,_=self.remote('POST','/api/login',{'username':'exampleuser','password':base.PASSWORD})
+        self.assertEqual(status,410)
+        self.assertNotIn('dino_session',self.cookies(headers))
 
     def test_public_mutations_require_exact_https_origin(self):
         for origin in [None,'http://127.0.0.1:'+str(self.server.server_port),'https://evil.example']:
             self.assertEqual(self.remote('POST','/api/login',{'username':'exampleuser','password':base.PASSWORD},origin=origin)[0],403)
         status,headers,_=self.request('POST','/api/login',{'username':'exampleuser','password':base.PASSWORD})
-        self.assertEqual(status,200)
-        self.assertFalse(self.cookies(headers)['dino_session']['secure'])
+        self.assertEqual(status,410)
+        self.assertNotIn('dino_session',self.cookies(headers))
 
     def test_oauth_public_start_uses_only_configured_https_callback(self):
         status,headers,_=self.remote('GET','/auth/dingtalk/start?redirect_uri=https://evil.example')

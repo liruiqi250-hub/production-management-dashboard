@@ -1,5 +1,6 @@
 ﻿param(
   [switch]$NoBrowser,
+  [switch]$DesktopWorker,
   [string]$PythonPath = '',
   [string]$LanAddress = '',
   [ValidateRange(1, 65535)][int]$Port = 8769
@@ -18,6 +19,16 @@ if ($LanAddress) {
   }
 } else {
   $LanAddress = Get-DashboardLanAddress
+  if ($DesktopWorker -and -not $LanAddress) {
+    # 开机早于 DHCP 时保持重试，避免一次选中回环地址后丢失内网访问。
+    for ($attempt = 0; $attempt -lt 15 -and -not $LanAddress; $attempt++) {
+      Start-Sleep -Seconds 2
+      $LanAddress = Get-DashboardLanAddress
+    }
+    if (-not $LanAddress -and -not (Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)) {
+      throw '开机网络尚未就绪，后台巡检将再次启动。'
+    }
+  }
 }
 $bindAddress = '0.0.0.0'
 if (-not $LanAddress) { $LanAddress = '127.0.0.1' }
@@ -54,8 +65,29 @@ function Get-ListenerIds {
 function Test-ProjectHealth {
   try {
     $health = Invoke-RestMethod -Uri "$localUrl/health" -TimeoutSec 2
-    return ($health.status -eq 'ready' -and $health.version -eq $softwareVersion -and $health.workspace_id -eq $workspaceId)
+    return ($health.status -eq 'ready' -and $health.version -eq $softwareVersion -and $health.workspace_id -eq $workspaceId -and
+      (-not $DesktopWorker -or $health.desktop_worker -eq $true))
   } catch { return $false }
+}
+
+$managedMarker = Join-Path $privatePath "startup_web_${Port}.json"
+if (-not $DesktopWorker -and (Test-Path -LiteralPath $managedMarker -PathType Leaf)) {
+  # 已安装的生产实例由同一 Windows 后台任务拥有；人工打开时只请求该任务。
+  $DesktopWorker = $true
+  if (-not (Test-ProjectHealth)) {
+    $installed = Get-Content -LiteralPath $managedMarker -Raw -Encoding UTF8 | ConvertFrom-Json
+    $managed = Get-ScheduledTask -TaskName $installed.web_task -TaskPath '\' -ErrorAction Stop
+    $expected = '-X utf8 -B "' + (Join-Path $PSScriptRoot 'ensure_dashboard_running.py') + '" --desktop-worker --port ' + $Port
+    if ($managed.Actions.Count -ne 1 -or $managed.Actions[0].Arguments -ne $expected -or $managed.Actions[0].WorkingDirectory -ne $workspacePath) {
+      throw '开机任务与当前工作目录不匹配，请检查安装。'
+    }
+    Start-ScheduledTask -InputObject $managed
+    for ($attempt = 0; $attempt -lt 60 -and -not (Test-ProjectHealth); $attempt++) { Start-Sleep -Seconds 1 }
+    if (-not (Test-ProjectHealth)) { throw '已请求开机任务，但后台服务尚未就绪，请检查任务状态。' }
+  }
+  Write-Output "生产管理看板 V${softwareVersion}：本机 $localUrl"
+  if (-not $NoBrowser) { Start-Process "$localUrl/" -WindowStyle Hidden }
+  return
 }
 
 $listeners = @(Get-ListenerIds)
@@ -75,6 +107,7 @@ if ($listeners.Count -gt 0) {
 if (-not $alreadyRunning) {
   New-Item -ItemType Directory -Path $privatePath -Force | Out-Null
   $arguments = @('-X', 'utf8', '-B', '-m', 'app.server', '--host', $bindAddress, '--port', "$Port", '--lan-ip', $LanAddress, '--workspace-id', $workspaceId)
+  if ($DesktopWorker) { $arguments += '--desktop-worker' }
   $process = Start-Process -FilePath $pythonExecutable -ArgumentList $arguments -WorkingDirectory $workspacePath -WindowStyle Hidden -RedirectStandardOutput (Join-Path $privatePath "server_${logSuffix}.log") -RedirectStandardError (Join-Path $privatePath "server_error_${logSuffix}.log") -PassThru
   for ($attempt = 0; $attempt -lt 50; $attempt++) {
     Start-Sleep -Milliseconds 300

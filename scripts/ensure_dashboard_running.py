@@ -15,7 +15,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def ensure_running(root: Path = ROOT, port: int = 8769) -> int:
+def ensure_running(root: Path = ROOT, port: int = 8769, *, desktop_worker: bool = False) -> int:
     """健康时只请求本地服务；不可达时调用带身份核验的原启动器。"""
     root = root.resolve()
     version = (root / "VERSION").read_text(encoding="utf-8-sig").strip()
@@ -25,7 +25,8 @@ def ensure_running(root: Path = ROOT, port: int = 8769) -> int:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
             health = json.loads(response.read(16384))
         if (isinstance(health, dict) and health.get("status") == "ready"
-                and health.get("version") == version and health.get("workspace_id") == workspace_id):
+                and health.get("version") == version and health.get("workspace_id") == workspace_id
+                and (not desktop_worker or health.get("desktop_worker") is True)):
             return 0
         _record(root, "健康接口返回其他版本或工作区；现有服务未改动。")
         return 2
@@ -39,7 +40,8 @@ def ensure_running(root: Path = ROOT, port: int = 8769) -> int:
             result = subprocess.run(
                 [str(powershell), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                  "-ExecutionPolicy", "RemoteSigned", "-File",
-                 str(root / "scripts/start_dashboard_V0.2.0.ps1"), "-NoBrowser", "-Port", str(port)],
+                 str(root / "scripts/start_dashboard_V0.2.0.ps1"), "-NoBrowser",
+                 *(["-DesktopWorker"] if desktop_worker else []), "-Port", str(port)],
                 cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=90,
             )
@@ -64,5 +66,6 @@ def _record(root: Path, message: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8769, choices=range(1, 65536), metavar="PORT")
+    parser.add_argument("--desktop-worker", action="store_true", help="在后台运行网页，登录后由单独的桌面工作进程处理用户操作")
     arguments = parser.parse_args()
-    raise SystemExit(ensure_running(port=arguments.port))
+    raise SystemExit(ensure_running(port=arguments.port, desktop_worker=arguments.desktop_worker))

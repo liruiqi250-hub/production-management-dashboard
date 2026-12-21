@@ -7,8 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.dingtalk_fixture import member_session
 from app.after_sales import AfterSales
-from app.jobs import Jobs, ACTIVE, check_manifest, file_lock, verify_candidates, write_json, run_job, codex_options
+from app.jobs import Jobs, ACTIVE, check_manifest, file_lock, finalize_job, verify_candidates, write_json, run_job, codex_options
 from app.store import Store, TZ
 from app.workdays import priority, is_workday
 from tests.test_store_server import StoreServerTests, synthetic_snapshot
@@ -35,7 +36,7 @@ class WorkdayTests(unittest.TestCase):
     def test_closed_pending_merge_and_unknown_year(self):
         for status in ["已解决", "完成验收", "待并案"]:
             self.assertFalse(priority({"status": status, "first_seen": "2026-09-01"})["urgent"])
-        result = priority({"status": "待处理", "first_seen": "2026-12-30"}, datetime(2027, 1, 5, tzinfo=TZ))
+        result = priority({"status": "待处理", "first_seen": "2027-12-30"}, datetime(2028, 1, 5, tzinfo=TZ))
         self.assertIsNone(result["workdays"])
         self.assertFalse(result["urgent"])
 
@@ -130,18 +131,17 @@ class JobTests(unittest.TestCase):
             write_json(jobs.path, {"id": job_id, "state": "queued", "started_at": datetime.now(TZ).isoformat(), "requested_by": "synthetic"})
             (jobs.path.parent / job_id).mkdir()
             def fake_subprocess(args, **kwargs):
-                if "--scope" in args:
-                    scope = args[args.index("--scope") + 1]
-                    folder = Path(args[args.index("--out") + 1])
-                    ids = SOURCE_GROUPS if scope == "production" else {"dayang": "虚构售后1", "yunyi": "虚构售后2", "jinnai": "虚构售后3"}
-                    results = [{"source_id": key, "group": name, "status": "verified_empty_range", "message_count": 0} for key,name in ids.items()]
-                    write_json(folder / "collection_manifest_V0.1.3.json", {"status": "exported", "sensitive_cache_cleanup": True, "start_inclusive": snapshot["period"]["start"], "end_exclusive": snapshot["period"]["end"], "export_results": results})
-                else:
-                    target = Path(args[args.index("--output-last-message") + 1])
-                    write_json(target, {"items": [], "after_sales_cases": [], "limitations": ["虚构空范围验收"]})
+                scope = args[args.index("--scope") + 1]
+                folder = Path(args[args.index("--out") + 1])
+                ids = SOURCE_GROUPS if scope == "production" else {"dayang": "虚构售后1", "yunyi": "虚构售后2", "jinnai": "虚构售后3"}
+                results = [{"source_id": key, "group": name, "status": "verified_empty_range", "message_count": 0} for key,name in ids.items()]
+                write_json(folder / "collection_manifest_V0.1.3.json", {"status": "exported", "sensitive_cache_cleanup": True, "start_inclusive": snapshot["period"]["start"], "end_exclusive": snapshot["period"]["end"], "export_results": results})
                 return SimpleNamespace(returncode=0)
-            with patch("app.jobs.subprocess.run", side_effect=fake_subprocess), patch("app.jobs.codex_executable", return_value="synthetic-codex"), patch("app.jobs.codex_options", return_value=[]):
-                self.assertEqual(run_job(root, job_id), 0)
+            with patch("app.jobs.subprocess.run", side_effect=fake_subprocess):
+                self.assertEqual(run_job(root, job_id, prepare_only=True), 0)
+            self.assertEqual(jobs.status()["state"], "awaiting_analysis")
+            write_json(jobs.path.parent / job_id / "analysis.json", {"items": [], "after_sales_cases": [], "limitations": ["虚构空范围验收"]})
+            self.assertEqual(finalize_job(root, job_id), 0)
             self.assertEqual(jobs.status()["state"], "completed")
             self.assertTrue((jobs.path.parent / job_id / "daily.html").is_file())
             self.assertEqual(store.snapshot()["coverage"]["message_count"], 0)
@@ -179,13 +179,13 @@ class JobTests(unittest.TestCase):
 
 class UnifiedApiTests(StoreServerTests):
     def test_new_routes_readonly_and_worker_authorization(self):
-        login = self.store.login("zengyue", self.password)
+        login = member_session(self.server, "zengyue")
         headers = {"Cookie": "dino_session=" + login["token"], "X-CSRF-Token": login["csrf"]}
         status, _, _ = self.request("GET", "/api/v1/after-sales", headers=headers)
         self.assertEqual(status, 200)
         status, _, _ = self.request("POST", "/api/jobs", {}, headers)
         self.assertEqual(status, 403)
-        login = self.store.login("liruiqi", self.password)
+        login = member_session(self.server, "liruiqi")
         headers = {"Cookie": "dino_session=" + login["token"], "X-CSRF-Token": login["csrf"]}
         with patch.object(self.server.jobs, "start", return_value={"state": "queued"}) as start:
             status, _, _ = self.request("POST", "/api/jobs", {}, headers)

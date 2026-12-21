@@ -109,6 +109,95 @@ class ProductionPrintingTests(unittest.TestCase):
         self.assertFalse(self.printing.status()["available"])
         self.runner.assert_not_called()
 
+    def test_web_queue_uses_desktop_status_and_only_desktop_claims_the_job(self):
+        online = self.printing.status()
+        status_provider = Mock(return_value=online)
+        web = ProductionPrinting(self.store, self.documents, status_provider=status_provider)
+        self.addCleanup(web.stop)
+        request_id = str(uuid.uuid4())
+        with patch.object(web, "_printer") as local_printer, patch.object(web, "_worker_lock") as local_lock:
+            web.start()
+            self.assertEqual(web.status(), online)
+            job = web.submit(self.output_id, self.actor, pages="2", request_id=request_id)
+            self.assertEqual(web.get(job["id"], self.actor)["state"], "queued")
+            self.assertEqual(web.active_output_ids(), {self.output_id})
+            self.assertIsNone(web._thread)
+            local_printer.assert_not_called()
+            local_lock.assert_not_called()
+        status_provider.return_value = {**online, "available": False, "reason": "桌面未登录"}
+        with self.assertRaisesRegex(ValueError, "桌面未登录"):
+            web.submit(self.output_id, self.actor, request_id=str(uuid.uuid4()))
+        self.assertEqual(web.submit(self.output_id, self.actor, pages="2", request_id=request_id), job)
+        self.assertEqual(self.documents.holds, 1)
+        self.runner.assert_not_called()
+        self.printing.start()
+        self.assertEqual(self.wait_terminal(web, job["id"])["state"], "submitted")
+        self.runner.assert_called_once()
+        self.assertEqual(web.active_output_ids(), set())
+
+    def test_web_start_does_not_recover_desktop_submission_in_progress(self):
+        job = self.submit()
+        in_progress = self.printing._take()
+        self.assertEqual(in_progress["id"], job["id"])
+        payload = self.printing.base / job["id"] / "payload.pdf"
+        web = ProductionPrinting(self.store, self.documents, status_provider=self.printing.status)
+        self.addCleanup(web.stop)
+        web.start()
+        self.assertEqual(web.get(job["id"], self.actor)["state"], "submitting")
+        self.assertTrue(payload.is_file())
+        self.printing.start()
+        self.assertEqual(self.wait_terminal(web, job["id"])["state"], "unknown")
+        self.printing.stop()
+        self.assertFalse(payload.exists())
+        self.runner.assert_not_called()
+
+    def test_second_desktop_waits_for_the_lock_and_takes_over_without_reprint(self):
+        entered = threading.Event()
+        finish = threading.Event()
+        def hold_first_job(manifest):
+            entered.set()
+            if not finish.wait(6):
+                raise RuntimeError("合成打印超时")
+            return {"state": "submitted"}
+        self.runner.side_effect = hold_first_job
+        first = self.submit()
+        self.printing.start()
+        self.assertTrue(self.printing.worker_active)
+        self.assertTrue(entered.wait(2))
+
+        waiting_runner = Mock(return_value={"state": "submitted"})
+        waiting = self.make_queue(waiting_runner)
+        self.addCleanup(finish.set)
+        with patch.object(waiting, "_recover", wraps=waiting._recover) as recover:
+            waiting.start()
+            self.assertFalse(waiting.worker_active)
+            self.assertTrue(waiting._thread.is_alive())
+            self.assertEqual(waiting.get(first["id"], self.actor)["state"], "submitting")
+            recover.assert_not_called()
+            finish.set()
+            self.assertEqual(self.wait_terminal(self.printing, first["id"])["state"], "submitted")
+            self.printing.stop()
+            self.assertFalse(self.printing.worker_active)
+            next_job = self.submit()
+            self.assertEqual(self.wait_terminal(waiting, next_job["id"])["state"], "submitted")
+            self.assertTrue(waiting.worker_active)
+            recover.assert_called_once()
+        waiting.stop()
+        self.assertFalse(waiting.worker_active)
+        self.runner.assert_called_once()
+        waiting_runner.assert_called_once_with(waiting.base / next_job["id"] / "manifest.json")
+
+    def test_waiting_desktop_stops_without_claiming_or_recovering(self):
+        self.printing.start()
+        waiting = self.make_queue(Mock())
+        with patch.object(waiting, "_recover") as recover:
+            waiting.start()
+            self.assertFalse(waiting.worker_active)
+            waiting.stop()
+            self.assertFalse(waiting._thread.is_alive())
+            self.assertTrue(self.printing.worker_active)
+            recover.assert_not_called()
+
     def test_viewer_can_queue_and_private_pdf_is_verified_held_copy(self):
         job = self.submit(pages="1-2,5", copies=2)
         self.assertEqual(job["state"], "queued")

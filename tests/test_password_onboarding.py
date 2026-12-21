@@ -34,16 +34,13 @@ class PasswordStoreTests(unittest.TestCase):
         self.store.change_password(username, created["initial_password"], self.password)
         return username
 
-    def test_fresh_bootstrap_accounts_require_first_password_change(self):
-        with tempfile.TemporaryDirectory(prefix="dino-new-password-schema-") as directory:
+    def test_fresh_bootstrap_has_no_password_file(self):
+        with tempfile.TemporaryDirectory() as directory:
             fresh = Store(directory)
-            users = fresh.users()
-            self.assertEqual({u["username"] for u in users}, {"liruiqi", "zengyue"})
-            for user in users:
-                self.assertIs(user["must_change_password"], True)
-                with fresh.connect() as connection:
-                    raw = connection.execute("SELECT * FROM users WHERE username=?", (user["username"],)).fetchone()
-                    self.assertIs(fresh.safe_user(raw)["must_change_password"], True)
+            self.assertEqual({u["username"] for u in fresh.users()}, {"liruiqi", "zengyue"})
+            self.assertFalse(list(fresh.private.glob("初始账号*")))
+            with fresh.connect() as conn:
+                self.assertTrue(all(r[0] == "!" for r in conn.execute("SELECT password_hash FROM users")))
 
     def test_old_six_column_users_migrate_without_forcing_existing_users(self):
         with tempfile.TemporaryDirectory(prefix="dino-old-password-schema-") as directory:
@@ -191,77 +188,9 @@ class PasswordHttpTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def login(self, username="liruiqi", password=None):
-        status, body, headers = self.request("POST", "/api/login",
-                                             {"username": username, "password": password or self.password})
-        self.assertEqual(status, 200)
-        result = json.loads(body)
-        return result, {"Cookie": "dino_session=" + headers.cookies["dino_session"].value, "X-CSRF-Token": result["csrf"]}
-
-    def assert_pending_denied(self, method, path, data, session):
-        status, body, _ = self.request(method, path, data, session)
-        self.assertEqual(status, 403)
-        self.assertEqual(json.loads(body).get("code"), "password_change_required")
-
-    def test_pending_session_identifies_user_but_cannot_read_business(self):
-        login, session = self.login()
-        self.assertIs(login["user"]["must_change_password"], True)
-        status, body, _ = self.request("GET", "/api/me", headers=session)
-        self.assertEqual(status, 200)
-        me = json.loads(body)
-        self.assertIs(me["user"]["must_change_password"], True)
-        self.assertEqual(me["csrf"], session["X-CSRF-Token"])
-        for path in ("/api/dashboard", "/api/v1/overview", "/api/v1/items", "/api/users", "/api/tokens",
-                     "/api/reports?kind=daily&end=2026-10-12&format=json",
-                     "/api/v1/reports?kind=weekly&end=2026-10-12&format=csv"):
-            with self.subTest(path=path):
-                self.assert_pending_denied("GET", path, None, session)
-
-    def test_pending_session_cannot_mutate_items_users_or_tokens(self):
-        _, session = self.login()
-        for method, path, data in (
-            ("POST", "/api/items", {"title": "不得新增的虚构事项"}),
-            ("PATCH", "/api/items/nonexistent", {"status": "处理中"}),
-            ("POST", "/api/users", {"username": "blocked_user", "display_name": "不得新增", "role": "viewer"}),
-            ("PATCH", "/api/users/zengyue", {"active": False}),
-            ("POST", "/api/users/zengyue/reset-password", {"reset": True}),
-            ("POST", "/api/tokens", {"label": "不得新增", "days": 7}),
-            ("PATCH", "/api/tokens/nonexistent", {"revoked": True}),
-        ):
-            with self.subTest(path=path):
-                self.assert_pending_denied(method, path, data, session)
-        self.assertNotIn("blocked_user", {u["username"] for u in self.store.users()})
-        self.assertTrue(next(u for u in self.store.users() if u["username"] == "zengyue")["active"])
-
-    def test_pending_password_and_logout_still_require_csrf(self):
-        _, session = self.login()
-        unsafe_headers = {"Cookie": session["Cookie"]}
-        self.assertEqual(self.request("POST", "/api/password",
-                                      {"old_password": self.password, "new_password": "Synthetic-New-789"}, unsafe_headers)[0], 403)
-        self.assertEqual(self.request("POST", "/api/logout", {}, unsafe_headers)[0], 403)
-        self.assertEqual(self.request("GET", "/api/me", headers=session)[0], 200)
-        self.assertEqual(self.request("POST", "/api/logout", {}, session)[0], 200)
-        self.assertEqual(self.request("GET", "/api/me", headers=session)[0], 401)
-
-    def test_successful_change_requires_relogin_and_unlocks_only_that_account(self):
-        _, session = self.login()
-        for old, new in ((self.password, self.password), (self.password, "TooShort"),
-                         ("Wrong-Original", "Synthetic-New-789")):
-            self.assertEqual(self.request("POST", "/api/password",
-                                          {"old_password": old, "new_password": new}, session)[0], 400)
-        self.assert_pending_denied("GET", "/api/v1/items", None, session)
-        new_password = "Synthetic-New-789"
-        self.assertEqual(self.request("POST", "/api/password",
-                                      {"old_password": self.password, "new_password": new_password}, session)[0], 200)
-        self.assertEqual(self.request("GET", "/api/me", headers=session)[0], 401)
-        changed, new_session = self.login(password=new_password)
-        self.assertIs(changed["user"]["must_change_password"], False)
-        self.assertEqual(self.request("GET", "/api/v1/items", headers=new_session)[0], 200)
-        self.assertEqual(self.request("POST", "/api/tokens", {"label": "改密后只读", "days": 7}, new_session)[0], 201)
-        other, other_session = self.login("zengyue")
-        self.assertIs(other["user"]["must_change_password"], True)
-        self.assert_pending_denied("GET", "/api/v1/items", None, other_session)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_legacy_initial_password_cannot_sign_in(self):
+        status, _, headers = self.request("POST", "/api/login", {"username": "liruiqi", "password": self.password})
+        self.assertEqual(status, 410)
+        self.assertNotIn("dino_session", headers.cookies)
+        old = self.store.login("liruiqi", self.password)
+        self.assertEqual(self.request("GET", "/api/me", headers={"Cookie": "dino_session=" + old["token"]})[0], 401)

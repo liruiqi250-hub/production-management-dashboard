@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+from tests.dingtalk_fixture import member_session
 from app.notification_cards import card_body, freeze_report, load_report, check_failure, operator_config, preview
 from app.dingtalk_notifications import Notifications, RobotClient, record_leader_route
 from app.store import Store, TZ, digest
@@ -33,10 +34,12 @@ class CardTests(unittest.TestCase):
         for invalid in ['../production_V0.2.0','a'*31,'a'*33,'../'+'a'*32]:
             with self.assertRaises(ValueError):load_report(self.store,invalid)
 
-    def test_card_uses_two_fixed_origin_buttons_and_short_text(self):
+    def test_card_uses_two_fixed_origin_buttons_and_bounded_detailed_text(self):
         body=card_body('生产日报\n'+('待跟进事项\n'*150),ORIGIN,'a'*32)
         card=json.loads(body)['notification_card'];p=card['msgParam']
-        self.assertEqual(card['msgKey'],'sampleActionCard2');self.assertLess(len(p['text']),500)
+        self.assertEqual(card['msgKey'],'sampleActionCard2');self.assertLessEqual(len(p['text']),1800)
+        self.assertGreater(len(p['text']),500)
+        self.assertLess(len(json.dumps(p,ensure_ascii=False).encode('utf-8')),15000)
         self.assertEqual(p['actionURL1'],ORIGIN+'/')
         self.assertEqual(p['actionURL2'],ORIGIN+'/?report='+'a'*32)
         client=RobotClient({},'example-robot')
@@ -60,7 +63,7 @@ class CardTests(unittest.TestCase):
                 self.assertEqual(request({})[0],401);render.assert_not_called()
                 made=self.store.create_user('example_reader','合成测试','viewer')
                 self.store.change_password('example_reader',made['initial_password'],'synthetic-password')
-                token=self.store.login('example_reader','synthetic-password')['token']
+                token=member_session(server, 'example_reader')['token']
                 status,headers,body=request({'Cookie':COOKIE+'='+token})
                 self.assertEqual(status,200);self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
                 self.assertEqual(body,b'%PDF-synthetic');self.assertEqual(headers['Cache-Control'],'no-store')

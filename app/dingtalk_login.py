@@ -71,7 +71,7 @@ class DingTalkLogin:
             self.config = {k: value[k] for k in ("client_id", "client_secret", "corp_id", "redirect_uri")}
             self.origin = f"{parsed.scheme}://{parsed.netloc}"
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            # 配置问题不能阻断原账号登录，不向匿名调用者泄露字段或密钥。
+            # 配置无效时关闭钉钉登录，不向匿名调用者泄露字段或密钥。
             return
         with store.connect() as conn:
             conn.executescript("""
@@ -99,6 +99,8 @@ class DingTalkLogin:
             result["binding_pending"] = bool(pending and conn.execute(
                 "SELECT 1 FROM dingtalk_pending WHERE token_hash=? AND expires>? AND corp_id=?",
                 (digest(pending), now(), self.config["corp_id"])).fetchone())
+            if result["binding_pending"]:
+                result["approval_code"] = digest(pending)[:12].upper()
             if username:
                 result["bound"] = bool(conn.execute(
                     "SELECT 1 FROM dingtalk_identities WHERE corp_id=? AND username=?",
@@ -133,7 +135,7 @@ class DingTalkLogin:
                 or not hmac.compare_digest(digest(credential), credential_hash)):
             return ""
         if kind == "session":
-            if not self.store.authenticate(credential):
+            if not self.authenticate_session(credential):
                 return ""
         elif not self.status(credential)["binding_pending"]:
             return ""
@@ -146,7 +148,7 @@ class DingTalkLogin:
 
     def start(self, *, public=False):
         if not self.enabled:
-            raise LoginError("钉钉登录尚未配置，请使用原账号登录")
+            raise LoginError("钉钉登录尚未配置，请联系管理员")
         state, cookie = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         expires = (datetime.now(TZ) + timedelta(minutes=10)).isoformat(timespec="seconds")
         with self.store.connect() as conn:
@@ -177,7 +179,7 @@ class DingTalkLogin:
 
     def workbench_start(self):
         if not self.enabled:
-            raise LoginError("钉钉登录尚未配置，请使用原账号登录")
+            raise LoginError("钉钉登录尚未配置，请联系管理员")
         nonce, cookie = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         expiry = (datetime.now(TZ) + timedelta(minutes=5)).isoformat(timespec="seconds")
         with self.store.connect() as conn:
@@ -209,10 +211,10 @@ class DingTalkLogin:
                     "grant_type": "client_credentials"})
                 access = token.get("access_token", "")
                 if not isinstance(access, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,4096}", access):
-                    raise LoginError("钉钉应用身份校验失败，请使用原账号登录", "workbench_app_token_invalid")
+                    raise LoginError("钉钉应用身份校验失败，请联系管理员", "workbench_app_token_invalid")
                 duration = token.get("expires_in", 0)
                 if not isinstance(duration, (int, float)) or not 120 <= duration <= 86400:
-                    raise LoginError("钉钉应用身份校验失败，请使用原账号登录", "workbench_token_expiry_invalid")
+                    raise LoginError("钉钉应用身份校验失败，请联系管理员", "workbench_token_expiry_invalid")
                 self._app_token = (access, time.monotonic() + min(duration - 60, 3600))
             access = self._app_token[0]
         profile = self._api("https://oapi.dingtalk.com/topapi/v2/user/getuserinfo?" + urlencode({"access_token": access}), {"code": code})
@@ -220,11 +222,11 @@ class DingTalkLogin:
             if profile.get("errcode") in (40014, 42001):
                 with self._token_lock:
                     self._app_token = None
-            raise LoginError("钉钉身份识别未完成，请重新打开工作台应用或使用原账号登录", "workbench_identity_rejected")
+            raise LoginError("钉钉身份识别未完成，请重新打开工作台应用", "workbench_identity_rejected")
         result = profile.get("result")
         subject = result.get("unionid") if isinstance(result, dict) else None
         if not isinstance(subject, str) or not 1 <= len(subject) <= 256 or any(ord(c) < 32 for c in subject):
-            raise LoginError("钉钉未返回有效身份，请使用原账号登录", "workbench_subject_invalid")
+            raise LoginError("钉钉未返回有效身份，请联系管理员", "workbench_subject_invalid")
         try:
             from app.dingtalk_notifications import record_leader_route
             record_leader_route(self.store, self.config['corp_id'], subject, result.get('userid'))
@@ -290,10 +292,10 @@ class DingTalkLogin:
             except (OSError, ValueError, AttributeError):
                 pass
             phase = "identity" if access else "token"
-            raise LoginError("暂时无法完成钉钉授权，请稍后重试或使用原账号登录",
+            raise LoginError("暂时无法完成钉钉授权，请稍后重试",
                              f"{phase}_http_{error.code}_{provider_code}") from None
         except (OSError, ValueError, urllib.error.URLError):
-            raise LoginError("暂时无法完成钉钉授权，请稍后重试或使用原账号登录", "api_unavailable") from None
+            raise LoginError("暂时无法完成钉钉授权，请稍后重试", "api_unavailable") from None
 
     def record_failure(self, error):
         """覆盖单条本机诊断；只含代码中的固定原因或受限接口错误标识。"""
@@ -306,30 +308,42 @@ class DingTalkLogin:
         except OSError:
             pass
 
-    def bind_pending(self, pending, session_token):
-        if not self.enabled or not pending:
-            raise LoginError("钉钉绑定已过期，请重新使用钉钉登录")
-        try:
-            with self.store.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                identity = conn.execute("SELECT * FROM dingtalk_pending WHERE token_hash=? AND expires>? AND corp_id=?",
-                                        (digest(pending), now(), self.config["corp_id"])).fetchone()
-                user = conn.execute("SELECT u.* FROM sessions s JOIN users u ON u.username=s.username "
-                                    "WHERE s.token_hash=? AND s.expires>? AND u.active=1 AND u.must_change_password=0",
-                                    (digest(session_token), now())).fetchone()
-                if not identity or not user:
-                    raise LoginError("绑定验证已失效，请重新登录后重试")
-                existing = conn.execute("SELECT * FROM dingtalk_identities WHERE corp_id=? AND (username=? OR subject_hash=?)",
-                                        (identity["corp_id"], user["username"], identity["subject_hash"])).fetchall()
-                if any(row["username"] != user["username"] or row["subject_hash"] != identity["subject_hash"] for row in existing):
-                    raise LoginError("这个钉钉身份或看板账号已绑定，请先由本人解绑，不会覆盖已有绑定")
-                conn.execute("INSERT OR IGNORE INTO dingtalk_identities VALUES(?,?,?,?)",
-                             (identity["corp_id"], identity["subject_hash"], user["username"], now()))
-                conn.execute("DELETE FROM dingtalk_pending WHERE token_hash=?", (digest(pending),))
-                conn.execute("INSERT INTO audit(time,username,action,details_json) VALUES(?,?,?,?)",
-                             (now(), user["username"], "bind_dingtalk", "{}"))
-        except sqlite3.IntegrityError:
-            raise LoginError("账号绑定发生冲突，请刷新后重试") from None
+    def bound_members(self):
+        if not self.enabled:
+            return set()
+        with self.store.connect() as conn:
+            return {row[0] for row in conn.execute("SELECT username FROM dingtalk_identities WHERE corp_id=?",
+                                                   (self.config["corp_id"],))}
+
+    def approve_member(self, username, code, actor):
+        """操作人须先通过管理员验证，核对员工本人从公司钉钉发来的申请码。"""
+        if not self.enabled or not isinstance(code, str) or not re.fullmatch(r"[a-fA-F0-9]{12}", code):
+            raise LoginError("请输入员工本人提供的12位申请码")
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            matches = conn.execute(
+                "SELECT subject_hash FROM dingtalk_pending WHERE corp_id=? AND expires>? AND substr(token_hash,1,12)=?",
+                (self.config["corp_id"], now(), code.lower())).fetchall()
+            member = conn.execute("SELECT role FROM users WHERE username=? AND active=1", (username,)).fetchone()
+            if len(matches) != 1 or not member:
+                raise LoginError("申请已过期或人员未启用，请核对后重试")
+            if member["role"] == "admin" and actor != "local-bootstrap":
+                raise LoginError("首次管理员身份须在服务器本机确认")
+            subject = matches[0]["subject_hash"]
+            try:
+                conn.execute("INSERT INTO dingtalk_identities VALUES(?,?,?,?)",
+                             (self.config["corp_id"], subject, username, now()))
+            except sqlite3.IntegrityError:
+                raise LoginError("人员或钉钉身份已有绑定，请核对原记录") from None
+            conn.execute("DELETE FROM dingtalk_pending WHERE corp_id=? AND subject_hash=?", (self.config["corp_id"], subject))
+            conn.execute("INSERT INTO audit(time,username,action,details_json) VALUES(?,?,?,?)",
+                         (now(), actor, "approve_dingtalk", json.dumps({"member": username})))
+
+    def authenticate_session(self, token):
+        # 旧版本的密码与钉钉会话格式相同，升级时均须重新验证。完整令牌的哈希参与数据库校验。
+        if self.enabled and token.startswith("ding."):
+            return self.store.authenticate(token, dingtalk=True)
+        return None
 
     def cancel_pending(self, pending):
         if self.enabled and pending:
@@ -350,9 +364,24 @@ class DingTalkLogin:
 
     @staticmethod
     def _session(conn, user):
-        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+        token, csrf = "ding." + secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         expiry = (datetime.now(TZ) + timedelta(hours=12)).isoformat(timespec="seconds")
         conn.execute("DELETE FROM sessions WHERE expires<?", (now(),))
         conn.execute("INSERT INTO sessions VALUES(?,?,?,?)", (digest(token), user["username"], csrf, expiry))
         return {"token": token, "csrf": csrf, "user": {key: user[key] for key in
-                ("username", "display_name", "role", "must_change_password")}}
+                ("username", "display_name", "role")} | {"must_change_password": False}}
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+    from app.store import Store
+
+    parser = argparse.ArgumentParser(description="在服务器本机确认首次管理员的公司钉钉身份")
+    parser.add_argument("--first-admin", action="store_true", required=True)
+    parser.parse_args()
+    ding = DingTalkLogin(Store(Path(__file__).resolve().parents[1]))
+    try:
+        ding.approve_member("liruiqi", input("核对李睿琪本人后输入其钉钉申请码：").strip(), "local-bootstrap")
+    except LoginError as error:
+        parser.exit(1, str(error) + "\n")
+    print("已关联管理员身份，请重新使用钉钉登录。")

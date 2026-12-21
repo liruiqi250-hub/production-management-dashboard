@@ -23,7 +23,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function apiHarness() {
   const calls = [], login = [], state = { csrf: 'session-one', user: { username: 'first' } };
-  const context = vm.createContext({ state,
+  const context = vm.createContext({ state, AbortController, setTimeout, clearTimeout,
     fetch: (url, options) => { const pending = deferred(); calls.push({ url, options, ...pending }); return pending.promise; },
     showLogin: () => { login.push(state.user?.username); state.csrf = null; state.user = null; },
   });
@@ -63,10 +63,10 @@ test('当前会话的 401 返回登录页并保留服务端错误', async () => 
   assert.equal(h.state.user, null);
 });
 
-test('账号密码错误的登录请求不会额外清空当前界面', async () => {
+test('已关闭的密码接口提示改用钉钉', async () => {
   const h = apiHarness(), pending = h.call('/api/login', { method: 'POST', body: { username: 'test' } });
-  h.calls[0].resolve(response({ error: '账号或密码错误' }, 401));
-  await assert.rejects(pending, /账号或密码错误/);
+  h.calls[0].resolve(response({ error: '请使用钉钉登录生产看板' }, 410));
+  await assert.rejects(pending, /请使用钉钉登录生产看板/);
   assert.equal(h.login.length, 0);
 });
 
@@ -92,9 +92,12 @@ test('解析 JSON 期间切换会话也拒绝旧响应', async () => {
 
 function productionHarness() {
   const calls = [], renders = [], acknowledgements = [], errors = [];
-  const state = { production: { orders: ['current'] } };
+  const state = { production: { orders: ['current'] }, snapshot: { marker: 'current' } };
   const context = vm.createContext({ state, current: true,
     api: (url, options) => { const pending = deferred(); calls.push({ url, options, ...pending }); return pending.promise; },
+    invalidatePendingDataRefresh: () => (state.dataEpoch = (state.dataEpoch || 0) + 1),
+    readDashboardPair: () => { const pending = deferred(); calls.push({ url: 'dashboard-pair', ...pending }); return pending.promise; },
+    applyDashboardPair: (fresh, options) => { state.snapshot = fresh.snapshot; state.production = fresh.production; renders.push(options.productionOpenId); },
     draftRequestCurrent: () => context.current,
     pruneBusinessDrafts: () => {}, renderProduction: openId => renders.push(openId),
     draftSnapshot: () => ({ state: '待发货', note: '虚构交付说明', source_ref: 'test-ref' }),
@@ -107,7 +110,7 @@ function productionHarness() {
 test('生产刷新请求迟到时不会覆盖当前账号的生产状态', async () => {
   const h = productionHarness(); h.context.form = {};
   const pending = h.run('reloadProduction("piece-one",form)');
-  h.context.current = false; h.calls[0].resolve({ orders: ['old-session'] });
+  h.context.current = false; h.calls[0].resolve({ snapshot: { marker: 'old-session' }, production: { orders: ['old-session'] } });
   await pending;
   assert.deepEqual(h.state.production, { orders: ['current'] });
   assert.equal(h.renders.length, 0);
@@ -116,8 +119,9 @@ test('生产刷新请求迟到时不会覆盖当前账号的生产状态', async
 test('生产刷新在当前会话成功更新并直达指定单件', async () => {
   const h = productionHarness(); h.context.form = {};
   const pending = h.run('reloadProduction("piece-one",form)');
-  h.calls[0].resolve({ orders: ['fresh'] }); await pending;
+  h.calls[0].resolve({ snapshot: { marker: 'fresh' }, production: { orders: ['fresh'] } }); await pending;
   assert.deepEqual(h.state.production, { orders: ['fresh'] });
+  assert.deepEqual(h.state.snapshot, { marker: 'fresh' });
   assert.deepEqual(h.renders, ['piece-one']);
 });
 
@@ -144,8 +148,8 @@ test('当前交付保存确认一次性说明，随后刷新指定单件', async
   h.calls[0].resolve({ ok: true }); await flush();
   assert.equal(h.acknowledgements.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(h.acknowledgements[0][2])), { note: '', source_ref: '' });
-  assert.equal(h.calls[1].url, '/api/production');
-  h.calls[1].resolve({ orders: ['updated'] }); await pending;
+  assert.equal(h.calls[1].url, 'dashboard-pair');
+  h.calls[1].resolve({ snapshot: { marker: 'updated' }, production: { orders: ['updated'] } }); await pending;
   assert.deepEqual(h.renders, ['piece-one']);
   assert.deepEqual(h.errors, ['']);
 });
@@ -160,9 +164,10 @@ function loadHarness() {
   };
   const context = vm.createContext({ state,
     api: url => { const pending = deferred(); calls.push({ url, ...pending }); return pending.promise; },
-    setBusinessDraftUser: user => users.push(user), $: element,
+    dashboardEntryPage:null, document:{querySelectorAll:()=>[]},clearPrivateView(){state.snapshot=null;state.production=null;state.dataEpoch++;},setPage(){},renderProduction(){},setBusinessDraftUser: user => users.push(user), $: element,
     clear: value => value, node: () => ({}), showPasswordRequired() {}, refreshJob() {}, initFilters() {},
     initLoginView: () => null, render: () => renders.push(state.user.username), showError() {}, downloadNotificationReport() {},
+    invalidatePendingDataRefresh: () => (state.dataEpoch = (state.dataEpoch || 0) + 1), setDataRefreshMessage() {},
   });
   vm.runInContext(loadSource, context);
   return { calls, users, renders, state, load: () => vm.runInContext('load()', context) };
@@ -184,13 +189,13 @@ test('同会话并发加载时，较早的 me 返回不能覆盖后发加载', a
 test('同会话旧 dashboard 迟到时不能写入新加载的状态', async () => {
   const h = loadHarness(), first = h.load();
   h.calls[0].resolve(me('old')); await flush();
-  const second = h.load(); h.calls[2].resolve(me('latest')); await flush();
-  h.calls[3].resolve({ office_staff: [], marker: 'latest' }); await flush();
-  h.calls[4].resolve({ marker: 'latest' }); await second;
-  h.calls[1].resolve({ office_staff: [], marker: 'old' }); await first;
+  const second = h.load(); h.calls[3].resolve(me('latest')); await flush();
+  h.calls[4].resolve({ office_staff: [], marker: 'latest' }); await flush();
+  h.calls[5].resolve({ marker: 'latest' }); await second;
+  h.calls[1].resolve({ office_staff: [], marker: 'old' }); h.calls[2].resolve({marker:'old'}); await first;
   assert.equal(h.state.user.username, 'latest');
   assert.equal(h.state.snapshot.marker, 'latest');
   assert.equal(h.state.production.marker, 'latest');
-  assert.equal(h.calls.length, 5, '旧加载不应在迟到 dashboard 后继续请求生产数据');
+  assert.equal(h.calls.length, 6, '每轮登录后两份数据并发请求，旧响应不能更新新账号');
   assert.deepEqual(h.renders, ['latest']);
 });

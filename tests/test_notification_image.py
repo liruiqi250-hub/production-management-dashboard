@@ -65,4 +65,4 @@ class ImageTests(unittest.TestCase):
 
     def test_long_title_card_also_stays_under_limit(self):
         card=json.loads(card_body('长标题'*100+'\n'+'内容'*500,'https://example.example.workers.dev','a'*32))
-        self.assertLess(len(card['notification_card']['msgParam']['text']),500)
+        self.assertLessEqual(len(card['notification_card']['msgParam']['text']),1800)

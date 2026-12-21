@@ -20,12 +20,12 @@ class WorkbenchTests(DingTalkFixture, unittest.TestCase):
         self.assertEqual(result['user']['username'],'exampleuser')
         self.assertEqual(self.store.authenticate(result['token'])['role'],'viewer')
 
-    def test_unknown_dingtalk_user_requires_original_explicit_password_binding(self):
+    def test_unknown_dingtalk_user_requires_approval(self):
         result=self.login('unknown-example-subject')
         self.assertIn('pending',result)
         self.assertNotIn('session',result)
         self.assertEqual(len(self.store.users()),4)
-        with self.assertRaises(LoginError):self.ding.bind_pending(result['pending'],'example-forged-session')
+        with self.assertRaises(LoginError):self.ding.approve_member('exampleuser','invalid','liruiqi')
 
     def test_wrong_cookie_expiry_and_replay_do_not_exchange_code(self):
         public,cookie=self.ding.workbench_start()
@@ -48,12 +48,12 @@ class WorkbenchTests(DingTalkFixture, unittest.TestCase):
             with self.assertRaises(LoginError):self.ding.workbench_login(parse_qs(urlsplit(url).query)['state'][0],cookie,'example-code')
             exchange.assert_not_called()
 
-    def test_disabled_and_initial_password_rules_still_apply(self):
+    def test_disabled_rejected_and_initial_password_not_required(self):
         self.bind()
         with self.store.connect() as c:c.execute("UPDATE users SET active=0 WHERE username='exampleuser'")
         with self.assertRaises(LoginError):self.login()
         with self.store.connect() as c:c.execute("UPDATE users SET active=1,must_change_password=1 WHERE username='exampleuser'")
-        self.assertTrue(self.login()['session']['user']['must_change_password'])
+        self.assertFalse(self.login()['session']['user']['must_change_password'])
 
     def test_native_exchange_only_trusts_fixed_enterprise_unionid(self):
         answers=[{'access_token':'example-enterprise-token','expires_in':7200},

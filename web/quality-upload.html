@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>质检与标签</title>
+  <link rel="stylesheet" href="/styles.css?v=0.3.57-1">
+  <link rel="stylesheet" href="/quality-upload.css?v=0.3.57-1">
+  <script src="/document-print-range.js?v=0.3.57-1" defer></script>
+  <script src="/quality-upload-package.js?v=0.3.57-1" defer></script>
+  <script src="/quality-upload.js?v=0.3.57-1" defer></script>
+</head>
+<body>
+  <main class="quality-upload">
+    <a class="quality-back" href="https://nav.oceanart.top/">‹ 返回总导航</a>
+    <h1>质检与标签</h1>
+    <p class="muted quality-intro">上传一份生产单，生成标签、钳工质检表和产品质检表。</p>
+    <form id="quality-upload-form" class="panel">
+      <label class="quality-file">生产单
+        <input id="quality-upload-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required aria-describedby="quality-file-help">
+      </label>
+      <p id="quality-file-help" class="small muted">支持 .xlsx，一次一份，最大 100 MB。单次最多生成 300 份。</p>
+      <fieldset>
+        <legend>生成哪些资料</legend>
+        <div class="quality-upload-choices">
+          <label class="checkbox"><input type="checkbox" name="kind" value="labels" checked>产品标签</label>
+          <label class="checkbox"><input type="checkbox" name="kind" value="fitter" checked>钳工质检表</label>
+          <label class="checkbox"><input type="checkbox" name="kind" value="product" checked>产品质检表</label>
+        </div>
+      </fieldset>
+      <div class="quality-upload-actions">
+        <button id="quality-upload-submit" type="submit" class="primary">生成资料</button>
+      </div>
+      <p id="quality-upload-status" role="status" aria-live="polite"></p>
+    </form>
+    <section id="quality-upload-result" class="panel quality-result" aria-labelledby="quality-result-heading" hidden>
+      <h2 id="quality-result-heading" tabindex="-1">生成结果</h2>
+      <label>选择资料<select id="quality-result-kind"></select></label>
+      <div class="quality-upload-actions">
+        <button id="quality-preview-button" type="button">预览 PDF</button>
+        <button id="quality-xlsx-button" type="button">下载 Excel</button>
+        <a id="quality-pdf-download" hidden>下载 PDF</a>
+        <button id="quality-print-button" type="button" aria-expanded="false" aria-controls="quality-print-options" hidden>打印 / 云打印</button>
+      </div>
+      <section id="quality-print-options" class="document-print-panel" aria-label="打印设置" hidden>
+        <div class="document-print-fields">
+          <label>页码范围
+            <select id="quality-print-mode">
+              <option value="all">全部页</option>
+              <option value="current">当前页</option>
+              <option value="range">自定义</option>
+            </select>
+          </label>
+          <label id="quality-print-range-label" hidden>自定义页码
+            <input id="quality-print-range" type="text" maxlength="1000" placeholder="例如 1-3,5">
+          </label>
+        </div>
+        <p id="quality-print-status" role="status" aria-live="polite"></p>
+        <a id="quality-print-link" class="document-print-link" target="_blank" rel="noopener noreferrer" hidden>打开打印页面</a>
+      </section>
+      <p id="quality-result-status" role="status" aria-live="polite"></p>
+      <div id="quality-preview-pages" class="document-pager" hidden>
+        <button id="quality-preview-previous" type="button">上一页</button>
+        <span id="quality-preview-number" class="document-page-label" role="status" aria-live="polite"></span>
+        <button id="quality-preview-next" type="button">下一页</button>
+        <a id="quality-preview-large" target="_blank" rel="noopener noreferrer">放大本页</a>
+      </div>
+      <div id="quality-pdf-preview"></div>
+      <details id="quality-upload-warnings" hidden>
+        <summary>生成说明</summary>
+        <ul></ul>
+      </details>
+    </section>
+    <p class="small muted">生成结果可逐份下载。原单未填写的内容、检验结果和签字留空。</p>
+    <noscript><p class="notice">请启用 JavaScript 后使用本工具。</p></noscript>
+  </main>
+</body>
+</html>

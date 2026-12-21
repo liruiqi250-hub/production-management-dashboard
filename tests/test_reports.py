@@ -3,6 +3,7 @@
 import copy
 import csv
 import io
+import re
 import unittest
 
 from app.reports import build_report, render_report_brief_html, render_report_csv, render_report_html
@@ -183,7 +184,7 @@ class ReportRangeTests(unittest.TestCase):
 
 
 class ReportExportTests(unittest.TestCase):
-    def test_leader_brief_is_bounded_and_completion_export_is_daily(self):
+    def test_management_report_keeps_all_progress_and_completion_export_is_daily(self):
         scope = '仅本轮造型确认，<script>不可扩展</script>，不含整机验收。'
         items = [test_item('brief-' + str(n), '2026-10-12', summary='长进展' * 100,
                            next_step='下一步' * 100,
@@ -192,9 +193,12 @@ class ReportExportTests(unittest.TestCase):
         report = build_report(test_snapshot(items), 'daily', '2026-10-12')
         output = render_report_brief_html(report)
         self.assertEqual(report['counts']['stage_confirmed'], 7)
-        self.assertEqual(output.count('data-item-id='), 6)
-        self.assertEqual(output.count('<li>'), 5)
-        self.assertIn('另有 1 项', output)
+        self.assertEqual(output.count('data-item-id='), 7)
+        self.assertIn('本期新增、更新与解决 · 7 项（去重）', output)
+        self.assertNotIn('最多5项', output)
+        self.assertNotIn('最多6项', output)
+        self.assertIn('长进展' * 100, output)
+        self.assertIn('下一步' * 100, output)
         self.assertNotIn('<script>', output)
         self.assertIn('&lt;script&gt;不可扩展&lt;/script&gt;', output)
         self.assertIn('来源快照覆盖范围', output)
@@ -204,6 +208,168 @@ class ReportExportTests(unittest.TestCase):
         csv_completed = list(csv.DictReader(io.StringIO(render_report_csv(report, completed_only=True))))
         self.assertEqual(len(csv_completed), 7)
         self.assertEqual({row['类型'] for row in csv_completed}, {'业务认可阶段'})
+
+    def test_management_report_retains_every_unresolved_item_and_deduplicates_long_body(self):
+        items = [test_item('old-' + str(n), '2026-09-01', '2026-09-02',
+                           summary='完整历史情况-' + str(n) + '-正文结束', owner='' if n == 0 else '甲')
+                 for n in range(18)]
+        items += [test_item('today', '2026-10-12', summary='本期完整摘要唯一标记', next_step='长待办' * 80),
+                  test_item('closed-before', '2026-09-01', '2026-10-01', '已解决', closed_at='2026-10-01'),
+                  test_item('closed-today', '2026-10-01', '2026-10-12', '已解决', closed_at='2026-10-12')]
+        report = build_report(test_snapshot(items), 'daily', '2026-10-12')
+        before = copy.deepcopy(report)
+        output = render_report_brief_html(report)
+        self.assertEqual(report, before)
+        self.assertEqual(output.count('data-item-id='), 20)
+        self.assertEqual(output.count('本期完整摘要唯一标记'), 1)
+        self.assertEqual(output.count('长待办' * 80), 1)
+        self.assertIn('完整未结附录 · 19 项', output)
+        for n in range(18):
+            self.assertIn('完整历史情况-' + str(n) + '-正文结束', output)
+        self.assertNotIn('closed-before', output)
+        self.assertIn('closed-today', output)
+        ids = set(re.findall(r'\bid="([^"]+)"', output))
+        self.assertTrue(set(re.findall(r'href="#([^"]+)"', output)).issubset(ids))
+        self.assertNotIn('<table', output)
+        self.assertIn('break-inside: auto', output)
+
+    def test_management_indexes_do_not_repeat_next_steps_or_mislabel_deadline_gaps(self):
+        assigned = test_item('assigned-without-date', '2026-10-12', owner='甲', deadline='',
+                             summary='完整进展仅一处', next_step='下一步只在正文出现',
+                             owner_basis={'kind': 'inferred', 'reason': '详细负责人判断应在看板核对', 'evidence': []})
+        unassigned = test_item('unassigned', '2026-10-12', owner='', deadline='')
+        report = build_report(test_snapshot([assigned, unassigned]), 'daily', '2026-10-12')
+        output = render_report_brief_html(report)
+        self.assertIn('待分派清单 · 1 项', output)
+        self.assertIn('生产未结缺期限 2 项', output)
+        self.assertEqual(output.count('下一步只在正文出现'), 1)
+        self.assertEqual(output.count('完整进展仅一处'), 1)
+        self.assertNotIn('详细负责人判断应在看板核对', output)
+        self.assertIn('消息推定·待确认', output)
+        assignment_block = output.split('<section id="assignment">', 1)[1].split('</section>', 1)[0]
+        self.assertNotIn('assigned-without-date', assignment_block)
+
+    def test_management_locator_previews_are_explicit_and_complete_sources_remain_in_csv(self):
+        evidence = [{'locator': 'full-locator-' + str(n), 'time': '2026-10-12',
+                     'sender': '测试发送人', 'text': '来源测试-' + str(n)} for n in range(9)]
+        report = build_report(test_snapshot([test_item('locators', '2026-10-12', evidence=evidence)]),
+                              'daily', '2026-10-12')
+        output = render_report_brief_html(report)
+        self.assertIn('full-locator-2', output)
+        self.assertNotIn('full-locator-3', output)
+        self.assertIn('另 6 条定位见完整HTML证据详情或CSV台账', output)
+        self.assertIn('full-locator-8', render_report_csv(report))
+        self.assertIn('full-locator-8', render_report_html(report))
+
+    def test_management_after_sales_keeps_full_background_and_personnel_scopes(self):
+        snapshot = test_snapshot([test_item('production', '2026-10-12', owner='甲')])
+        snapshot['after_sales'] = {'periods': ['2026-09', '2026-10'], 'cases': [
+            {'id': 'after-one', 'company': '测试公司', 'source_case_id': 'AS-1', 'period': '2026-09',
+             'owner': '甲', 'status': '跟进中', 'include_in_total': True, 'observed': '故障情况' * 70 + '情况全文结尾',
+             'handling': '已给建议但尚未收到恢复反馈', 'next_action': '待确认' * 80 + '下一步全文结尾',
+             'progress_note': '已记录实际协调情况', 'evidence': [{'locator': 'case:one', 'text': '售后原文不可展开'}]},
+            {'id': 'after-two', 'company': '测试公司', 'source_case_id': 'AS-2', 'period': '2026-10',
+             'owner': None, 'status': '待确认', 'include_in_total': True, 'observed': '待分派售后情况', 'next_action': '请先分派跟进人'},
+            {'id': 'after-accepted', 'company': '测试公司', 'period': '2026-10', 'owner': '甲',
+             'status': '完成验收', 'observed': '来源已明确验收的历史事项', 'next_action': '无'},
+        ]}
+        report = build_report(snapshot, 'daily', '2026-10-12')
+        output = render_report_brief_html(report)
+        self.assertIn('人员待办（生产 / 售后）', output)
+        self.assertIn('生产待办 · 1 项', output)
+        self.assertIn('售后待办 · 1 项', output)
+        self.assertIn('售后跟进（当前台账附录） · 3 项', output)
+        self.assertIn('故障情况' * 70 + '情况全文结尾', output)
+        self.assertIn('待确认' * 80 + '下一步全文结尾', output)
+        self.assertIn('已给建议但尚未收到恢复反馈', output)
+        self.assertIn('售后：缺跟进负责人；资料月份 2026-10', output)
+        self.assertIn('当前售后台账不重建历史期末状态', output)
+        self.assertIn('case:one', output)
+        self.assertNotIn('售后原文不可展开', output)
+        detailed = render_report_html(report)
+        self.assertIn('故障情况' * 70 + '情况全文结尾', detailed)
+        self.assertIn('待确认' * 80 + '下一步全文结尾', detailed)
+
+    def test_management_personnel_keeps_office_order_and_excludes_non_main_after_sales(self):
+        names = ['张英', '郭逸', '王星', '李睿琪', '银小芹', '张利伟']
+        snapshot = test_snapshot([])
+        snapshot['office_staff'] = names.copy()
+        cases = [
+            {'id': 'main-assigned', 'company': '大洋', 'product': '霸王龙', 'source_case_id': 'DY-02',
+             'observed': '嘴部动作异常，完整后续情况', 'owner': '王星', 'status': '已给建议', 'include_in_total': True},
+            {'id': 'main-unassigned', 'company': '金耐', 'product': '翼龙', 'source_case_id': 'JN-01',
+             'observed': '右翅无法抬起。完整后续情况', 'owner': None, 'status': '待检查', 'include_in_total': True},
+            {'id': 'merge-assigned', 'company': '大洋', 'owner': '郭逸', 'status': '待并案', 'include_in_total': True},
+            {'id': 'uncounted-assigned', 'company': '大洋', 'owner': '郭逸', 'status': '待检查', 'include_in_total': False},
+            {'id': 'accepted-assigned', 'company': '大洋', 'owner': '郭逸', 'status': '完成验收', 'include_in_total': True},
+            {'id': 'uncounted-unassigned', 'company': '大洋', 'owner': None, 'status': '待检查', 'include_in_total': False},
+            {'id': 'merge-unassigned', 'company': '大洋', 'owner': None, 'status': '待并案', 'include_in_total': False},
+        ]
+        snapshot['after_sales'] = {'cases': cases}
+        report = build_report(snapshot, 'daily', '2026-10-12')
+        snapshot['office_staff'].reverse()
+        self.assertEqual(report['office_staff'], names)
+        output = render_report_brief_html(report)
+        personnel = output.split('<section id="personnel">', 1)[1].split('</section>', 1)[0]
+        self.assertEqual(re.findall(r'<div class="person-block"><h3>(.*?)</h3>', personnel), names)
+        zero_person = personnel.split('<h3>郭逸</h3>', 1)[1].split('<div class="person-block">', 1)[0]
+        self.assertIn('生产待办 · 0 项', zero_person)
+        self.assertIn('售后待办 · 0 项', zero_person)
+        self.assertIn('大洋 · 霸王龙 · 嘴部动作异常', personnel)
+        self.assertIn('main-assigned', personnel)
+        assignments = output.split('<section id="assignment">', 1)[1].split('</section>', 1)[0]
+        self.assertIn('待分派清单 · 1 项', assignments)
+        self.assertIn('金耐 · 翼龙 · 右翅无法抬起', assignments)
+        self.assertIn('main-unassigned', assignments)
+        for item_id in ['merge-assigned', 'uncounted-assigned', 'accepted-assigned',
+                        'uncounted-unassigned', 'merge-unassigned']:
+            self.assertNotIn(item_id, personnel)
+            self.assertNotIn(item_id, assignments)
+            self.assertIn('data-after-sales-id="' + item_id + '"', output)
+        self.assertEqual(output.count('data-after-sales-id='), len(cases))
+
+    def test_management_personnel_falls_back_to_complete_default_office_list(self):
+        from app.office import DEFAULT_NAMES
+        report = build_report(test_snapshot([]), 'daily', '2026-10-12')
+        output = render_report_brief_html(report)
+        personnel = output.split('<section id="personnel">', 1)[1].split('</section>', 1)[0]
+        self.assertEqual(re.findall(r'<div class="person-block"><h3>(.*?)</h3>', personnel), DEFAULT_NAMES)
+        self.assertEqual(personnel.count('生产待办 · 0 项'), len(DEFAULT_NAMES))
+        self.assertEqual(personnel.count('售后待办 · 0 项'), len(DEFAULT_NAMES))
+
+    def test_management_report_keeps_historical_boundaries_and_no_raw_evidence(self):
+        row = test_item('later', '2026-10-01', '2026-10-14', '已解决',
+                        closed_at='2026-10-14', summary='未来摘要不能泄漏', next_step='未来待办不能泄漏',
+                        owner_basis={'kind': 'inferred', 'reason': '来源推定',
+                                     'evidence': [{'text': '负责人依据原文不能展开'}]},
+                        evidence=[{'locator': 'before-cutoff', 'time': '2026-10-11', 'text': '原文不能展开'},
+                                  {'locator': 'after-cutoff', 'time': '2026-10-14', 'text': '未来证据不能泄漏'}])
+        report = build_report(test_snapshot([row]), 'daily', '2026-10-12')
+        output = render_report_brief_html(report)
+        self.assertEqual(report['counts']['unresolved'], 1)
+        self.assertIn('截至报告期末未结；当前已解决', output)
+        self.assertIn('before-cutoff', output)
+        for marker in ('未来摘要不能泄漏', '未来待办不能泄漏', 'after-cutoff', '未来证据不能泄漏',
+                       '原文不能展开', '负责人依据原文不能展开'):
+            self.assertNotIn(marker, output)
+
+    def test_management_report_handles_empty_state_and_display_damage_without_mutating_csv(self):
+        empty = render_report_brief_html(build_report(test_snapshot([]), 'daily', '2026-10-12'))
+        self.assertIn('本期暂无可按日期归属', empty)
+        self.assertIn('当前快照暂无售后台账事项', empty)
+        self.assertIn('生产待办 · 0 项', empty)
+        self.assertIn('售后待办 · 0 项', empty)
+        snapshot = test_snapshot([test_item('damaged', '2026-10-12',
+                                  title='正\u200b常\ufffd标题', summary='完整\u202e摘要<script>测试</script>')])
+        report = build_report(snapshot, 'weekly', '2026-10-12')
+        output = render_report_brief_html(report)
+        self.assertIn('管理周报', output)
+        self.assertIn('正常〔原文缺字〕标题', output)
+        self.assertNotIn('\u202e', output)
+        self.assertNotIn('\u200b', output)
+        self.assertNotIn('<script>', output)
+        self.assertIn('&lt;script&gt;测试&lt;/script&gt;', output)
+        self.assertIn('正\u200b常\ufffd标题', render_report_csv(report))
 
     def test_evidence_is_collapsible_escaped_and_not_repeated(self):
         attack = '<script>evidence_only_payload</script>'

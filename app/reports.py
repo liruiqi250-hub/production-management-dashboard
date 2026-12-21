@@ -18,6 +18,7 @@ from typing import Any
 
 from app import __version__ as SOFTWARE_VERSION
 from app.ownership import owner_description
+from app.report_presentation import display_text
 
 
 SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
@@ -251,33 +252,21 @@ def build_report(snapshot: dict, kind: str, end_date: str) -> dict:
         "items": visible, "coverage": coverage, "limitations": limitations,
         "executive_summary": summary,
         "after_sales": copy.deepcopy(snapshot.get("after_sales") or {}),
+        "office_staff": copy.deepcopy(snapshot.get("office_staff") or []),
         "count_note": "新增、更新、解决分别按事件计数，可能交叉，不相加为事项总数；更新仅含更早发生且本期最近出现的事项。",
     }
 
 
 def _esc(value: Any) -> str:
-    return html.escape(_text(value), quote=True)
+    return html.escape(display_text(value), quote=True)
 
 
 def after_sales_html(report):
-    data = report.get("after_sales") or {}
-    cases = data.get("cases") or []
-    if not cases:
-        return ""
-    rows = []
-    for item in cases:
-        mark = "优先处理 · " if item.get("priority", {}).get("urgent") else ""
-        rows.append('<tr><td>' + _esc(item.get("company")) + ' · ' + _esc(item.get("source_case_id"))
-                    + '<br>资料月份 ' + _esc(item.get("period")) + '</td><td>' + _esc(mark + item.get("status", ""))
-                    + '</td><td>跟进负责人：' + _esc(item.get("owner") or "待判断") + '（' + _esc(owner_description(item)) + '）<br>' + _esc(_text(item.get("observed"))[:80]) + '<br>下一步：' + _esc(_text(item.get("next_action"))[:100])
-                    + '</td></tr>')
-    return ('<section><h2>售后跟进（当前台账附录）</h2><p class="muted">资料月份：'
-            + _esc('、'.join(data.get("periods") or [])) + '；历史记录待复核，不作为报告期内新增故障。已给建议、资料已发、当次恢复不等于完成验收。</p>'
-            + '<table><colgroup><col style="width:18%"><col style="width:12%"><col style="width:70%"></colgroup><thead><tr><th>公司 / 事项 / 月份</th><th>状态</th><th>摘要与下一步</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></section>')
+    return _management_after_sales_html(report)
 
 
 def _paragraph(value: Any, fallback: str = "待补充") -> str:
-    return _esc(value if _text(value).strip() else fallback).replace("\n", "<br>")
+    return _esc(display_text(value) or fallback).replace("\n", "<br>")
 
 
 def _media_text(media: Any) -> str:
@@ -480,39 +469,274 @@ def _brief_time(value: Any) -> str:
     return _esc(value[:19].replace("T", " ") if value else "未记录")
 
 
+def _report_anchor(item: dict, prefix: str = "item") -> str:
+    key = _text(item.get("id")) or _text([item.get("source_id"), item.get("title"), item.get("observed")])
+    return prefix + "-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _source_locators(item: dict) -> str:
+    """管理正文仅带来源定位，不复制聊天原文或负责人依据中的原文。"""
+    values = []
+    for entry in item.get("evidence") or []:
+        if isinstance(entry, dict):
+            locator = _text(entry.get("locator"))
+            if not locator:
+                locator = " | ".join(_text(entry.get(k)) for k in ("source_id", "source_ref") if entry.get(k))
+            _append_unique(values, locator)
+    if not values and isinstance(item.get("evidence"), str):
+        return "来源定位请查售后台账附件；本稿不展开原文。"
+    if not values:
+        return "来源定位待补充"
+    return "；".join(values[:3]) + (f"；另 {len(values) - 3} 条定位见完整HTML证据详情或CSV台账。" if len(values) > 3 else "")
+
+
+def _management_item_html(item: dict, tags: list[str] | None = None) -> str:
+    """宽段落承载完整摘要；长事项允许分页，标题及字段标签尽量同行。"""
+    metadata = ["当前快照状态：" + _text(item.get("status") or "待核"),
+                "跟进负责人：" + _text(item.get("owner") or "未指定"),
+                "期限：" + _text(item.get("deadline") or "未指定"),
+                "审核：" + _text(item.get("review_state") or "待审核")]
+    owner_note = owner_description(item)
+    fields = [('进展 / 情况', item.get("summary")), ('下一步', item.get("next_step"))]
+    if item.get("closure_scope"):
+        fields.append(("关闭范围", item["closure_scope"]))
+    for field, label in (("stage_confirmation", "业务认可阶段"), ("work_completion", "现场完成反馈")):
+        event = item.get(field)
+        if isinstance(event, dict) and event.get("time") and event.get("locator"):
+            fields.append((label, _text(event.get("scope") or "范围待补充") + "（" + _text(event["time"])
+                           + "；来源定位：" + _text(event["locator"]) + "）"))
+    if item.get("report_note"):
+        fields.append(("报告说明", item["report_note"]))
+    return ('<article class="report-item" id="' + _report_anchor(item) + '" data-item-id="' + _esc(item.get("id")) + '">'
+            + '<h3>' + _paragraph(item.get("title"), "未命名事项") + '</h3>'
+            + ('<p class="event-label">' + _esc(" · ".join(tags)) + '</p>' if tags else '')
+            + '<p class="item-meta">' + _esc(" · ".join(metadata)) + ' · 负责人依据：' + _esc(owner_note) + '</p>'
+            + ''.join('<p class="item-field"><strong>' + label + '：</strong>' + _paragraph(value) + '</p>' for label, value in fields)
+            + '<p class="locators">事项编号：' + _esc(item.get("id")) + ' · 类别：' + _esc(item.get("category"))
+            + ' · 来源：' + _esc(item.get("group")) + ' / ' + _esc(item.get("source_id"))
+            + '<br>首次：' + _brief_time(item.get("first_seen")) + ' · 最近出现：' + _brief_time(item.get("last_seen"))
+            + ' · 明确解决日期：' + _brief_time(item.get("closed_at"))
+            + '<br>来源定位：' + _esc(_source_locators(item)) + '</p></article>')
+
+
+def _management_reference(item: dict, extra: str = "", after_sales: bool = False) -> str:
+    title = item.get("title")
+    if after_sales:
+        symptom = re.split(r"[。；，\n]", display_text(item.get("observed")), maxsplit=1)[0].strip()
+        if len(symptom) > 64:
+            symptom = symptom[:64] + "…"
+        title = " · ".join(dict.fromkeys(part for part in (display_text(item.get("company")),
+                              display_text(item.get("product")), symptom) if part))
+        title = title or item.get("source_case_id") or item.get("id")
+    # 索引只做导航；完整背景、进展与待办在对应事项正文出现一次。
+    return ('<li><a href="#' + _report_anchor(item, "after-sales" if after_sales else "item") + '">'
+            + _paragraph(title, "未命名事项") + '</a> <span class="muted">（' + _esc(item.get("id"))
+            + ' · ' + _esc(item.get("status") or "状态待核") + ' · 跟进：' + _esc(item.get("owner") or "未指定")
+            + '）</span>' + ('<br>' + _esc(extra) if extra else '') + '</li>')
+
+
+def _management_after_sales_html(report: dict) -> str:
+    data = report.get("after_sales") or {}
+    cases = data.get("cases") or []
+    body = []
+    for case in cases:
+        body.append('<article class="report-item" id="' + _report_anchor(case, "after-sales")
+                    + '" data-after-sales-id="' + _esc(case.get("id")) + '"><h3>'
+                    + _esc(case.get("company")) + ' · ' + _esc(case.get("source_case_id") or case.get("id"))
+                    + '</h3><p class="item-meta">资料月份：' + _esc(case.get("period") or "待核")
+                    + ' · 当前状态：' + _esc(case.get("status") or "待核")
+                    + ' · 跟进负责人：' + _esc(case.get("owner") or "未指定")
+                    + (' · 优先处理' if (case.get("priority") or {}).get("urgent") else '')
+                    + ' · 负责人依据：' + _esc(owner_description(case)) + '</p>'
+                    + '<p><strong>情况：</strong>' + _paragraph(case.get("observed")) + '</p>'
+                    + '<p><strong>已记录处理 / 建议：</strong>' + _paragraph(case.get("handling")) + '</p>'
+                    + ('<p><strong>后续处理说明：</strong>' + _paragraph(case["progress_note"]) + '</p>' if case.get("progress_note") else '')
+                    + (''.join(
+                        '<p><strong>员工跟进记录：</strong>' + _esc((u.get("time") or "")[:16].replace("T", " "))
+                        + ' ' + _esc(u.get("name") or "")
+                        + ((' [' + _esc(u.get("status")) + ']') if u.get("status") else '')
+                        + '：' + _paragraph(u.get("note")) + '</p>'
+                        for u in (case.get("manual_updates") or []) if u.get("note")
+                    ))
+                    + '<p><strong>下一步：</strong>' + _paragraph(case.get("next_action")) + '</p>'
+                    + '<p class="locators">事项编号：' + _esc(case.get("id")) + ' · 最近进展记录：'
+                    + _esc(case.get("progress_at") or "未记录") + '<br>来源定位：'
+                    + _esc(_source_locators(case)) + '</p></article>')
+    return ('<section id="after-sales"><h2>售后跟进（当前台账附录） · ' + str(len(cases)) + ' 项</h2>'
+            + '<p class="section-note">资料月份：' + _esc('、'.join(data.get("periods") or []))
+            + '。当前售后台账不重建历史期末状态，不计为报告期新增故障；已给建议、资料已发、当次恢复不等于完成验收。</p>'
+            + (''.join(body) if body else '<p class="muted">当前快照暂无售后台账事项；不据此推定售后无问题。</p>') + '</section>')
+
+
+def _render_management_report_html(report: dict) -> str:
+    period, counts = report.get("period") or {}, report.get("counts") or {}
+    sections, coverage = report.get("sections") or {}, report.get("coverage") or {}
+    source_period = coverage.get("source_period") or {}
+    progress = _unique(sections.get("progress") or [])
+    unresolved = _unique(sections.get("unresolved") or [])
+    attention = _unique(sections.get("attention") or [])[:8]
+    memberships = {key: {_text(row.get("id")) for row in sections.get(key) or []}
+                   for key in ("new", "updated", "closed", "stage_confirmed", "work_reported")}
+    event_labels = {"new": "本期新增", "updated": "更早事项本期更新", "closed": "本期解决",
+                    "stage_confirmed": "业务认可阶段", "work_reported": "现场完成反馈"}
+    full_items = set()
+    progress_html = []
+    for item in progress:
+        progress_html.append(_management_item_html(item, [event_labels[k] for k, ids in memberships.items()
+                                                        if _text(item.get("id")) in ids]))
+        full_items.add(_report_anchor(item))
+    unresolved_html = []
+    for item in unresolved:
+        if _report_anchor(item) in full_items:
+            unresolved_html.append('<ul class="reference-list">' + _management_reference(item, "完整进展与确认范围见本期进展对应事项。") + '</ul>')
+        else:
+            unresolved_html.append(_management_item_html(item))
+            full_items.add(_report_anchor(item))
+    gap_html = []
+    for key, label in (("closure_date_gaps", "解决日期缺口"), ("date_gaps", "日期 / 状态待核")):
+        values = _unique(sections.get(key) or [])
+        if not values:
+            continue
+        pieces = []
+        for item in values:
+            if _report_anchor(item) in full_items:
+                pieces.append('<ul class="reference-list">' + _management_reference(item, _text(item.get("report_note"))) + '</ul>')
+            else:
+                pieces.append(_management_item_html(item))
+                full_items.add(_report_anchor(item))
+        gap_html.append('<section><h2>' + label + ' · ' + str(len(values)) + ' 项</h2>' + ''.join(pieces) + '</section>')
+    after_sales = (report.get("after_sales") or {}).get("cases") or []
+    active_after_sales = [case for case in after_sales if case.get("include_in_total") is True
+                          and case.get("status") not in {"完成验收", "待并案"}]
+    from app.office import DEFAULT_NAMES
+    staff = report.get("office_staff") or DEFAULT_NAMES
+    personnel = {name: {"生产": [], "售后": []} for name in staff}
+    for kind, values in (("生产", unresolved), ("售后", active_after_sales)):
+        for item in values:
+            owner = _text(item.get("owner")).strip()
+            if owner:
+                personnel.setdefault(owner, {"生产": [], "售后": []})[kind].append(item)
+    personnel_html = []
+    for owner, assignments in personnel.items():
+        content = []
+        for kind, values in assignments.items():
+            content.append('<h4>' + kind + '待办 · ' + str(len(values)) + ' 项</h4>'
+                           + ('<ul class="reference-list">' + ''.join(_management_reference(item, after_sales=kind == "售后")
+                                                                      for item in values) + '</ul>'
+                              if values else '<p class="muted">暂无已分派的' + kind + '待办。</p>'))
+        personnel_html.append('<div class="person-block"><h3>' + _esc(owner) + '</h3>' + ''.join(content) + '</div>')
+    assignments = [item for item in unresolved if not _text(item.get("owner")).strip()]
+    assignment_html = []
+    for item in assignments:
+        assignment_html.append(_management_reference(item, "生产：缺跟进负责人"))
+    for case in active_after_sales:
+        if not _text(case.get("owner")).strip():
+            assignment_html.append(_management_reference(case, "售后：缺跟进负责人；资料月份 " + _text(case.get("period")), after_sales=True))
+    stats = [("new", "生产本期新增"), ("updated", "生产更早事项本期更新"), ("closed", "生产本期解决"),
+             ("stage_confirmed", "生产业务认可阶段"), ("work_reported", "生产现场完成反馈"), ("unresolved", "生产期末未结"),
+             ("overdue", "生产超期未结"), ("missing_owner", "生产未结缺负责人"), ("missing_deadline", "生产未结缺期限")]
+    overview = '<dl class="overview">' + ''.join('<div><dt>' + label + '</dt><dd>' + _esc(counts.get(key, 0)) + ' 项</dd></div>' for key, label in stats) + '</dl>'
+    groups = coverage.get("groups") or []
+    group_html = ('<ul>' + ''.join('<li>' + _esc(group.get("group")) + ' / ' + _esc(group.get("source_id"))
+                                  + '：来源快照消息 ' + _esc(group.get("message_count", "未记录")) + ' 条</li>' for group in groups)
+                  + '</ul>') if groups else '<p>来源群覆盖明细未记录。</p>'
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            + '<title>' + _esc(report.get("title")) + '</title><style>' + _MANAGEMENT_REPORT_CSS + '</style></head><body><main>'
+            + '<div class="toolbar"><button type="button" onclick="window.print()">打印 / 另存为 PDF</button></div>'
+            + '<header><h1>' + _esc(report.get("title")) + '</h1>'
+            + '<p class="meta">版本 V' + _esc(report.get("version")) + ' · 报告范围：' + _esc(period.get("start"))
+            + ' 至 ' + _esc(period.get("end")) + '（中国自然日）<br>来源快照生成：' + _brief_time(report.get("source_generated_at"))
+            + ' · 统计截止：' + _brief_time(coverage.get("source_cutoff")) + '<br>报告生成：' + _brief_time(report.get("generated_at")) + '</p>'
+            + ('<p class="notice">' + _esc(report['notification_label']) + '；内容固定为发送时归档版本。</p>' if report.get('notification_label') else '')
+            + '<p class="section-note">按来源快照列示实际进展、确认范围及后续安排。跟进负责人表示办公室协调人员；收到、发视频、寄件安排和建议不自动计为解决或最终验收。</p>'
+            + '<nav class="report-nav" aria-label="报告目录"><a href="#progress">本期进展</a><a href="#attention">需要关注</a><a href="#personnel">人员待办</a><a href="#after-sales">售后台账</a><a href="#assignment">待分派</a><a href="#unresolved">完整未结</a><a href="#coverage">来源与限制</a></nav></header>'
+            + '<section><h2>总体情况</h2><p>待跟进合计 ' + str(len(unresolved) + len(active_after_sales))
+            + ' 项：生产期末未结 ' + str(len(unresolved)) + ' 项、售后当前主台账 '
+            + str(len(active_after_sales)) + ' 项；待分派 ' + str(len(assignment_html)) + ' 项。</p>'
+            + '<p class="section-note">下列本期事件统计为生产事项；售后按当前主台账单列，历史月份不计为本期新增故障。</p>'
+            + overview + ''.join('<p>' + _paragraph(line) + '</p>' for line in report.get("executive_summary") or [])
+            + '<p class="muted">' + _esc(report.get("count_note")) + '</p></section>'
+            + '<section id="progress"><h2>本期新增、更新与解决 · ' + str(len(progress)) + ' 项（去重）</h2>'
+            + '<p class="section-note">同一事项只展开一次，新增、更新、解决及阶段反馈分别标注；确认只覆盖所述节点。</p>'
+            + (''.join(progress_html) or '<p class="muted">本期暂无可按日期归属的新增、更新、解决或阶段反馈。历史未结见完整附录。</p>') + '</section>'
+            + '<section id="attention"><h2>需要关注 · ' + str(len(attention)) + ' 项</h2><p class="section-note">最多列8项，优先超期未结、问题及负责人空缺；全部未结事项均在附录列示。</p>'
+            + ('<ul class="reference-list">' + ''.join(_management_reference(item) for item in attention) + '</ul>' if attention else '<p class="muted">暂无需优先列示的事项。</p>') + '</section>'
+            + '<section id="personnel"><h2>人员待办（生产 / 售后）</h2><p class="section-note">生产采用报告期末未结，售后仅列当前计入主台账且未完成验收、非待并案的事项；两类口径分列。办公室名单按顺序列示，暂无待办者保留0项。负责人依据以对应事项为准，待确认分工不视为人工确认。</p>'
+            + (''.join(personnel_html) or '<p class="muted">暂无有明确跟进负责人的待办；请核对待分派清单。</p>') + '</section>'
+            + '<section id="assignment"><h2>待分派清单 · ' + str(len(assignment_html)) + ' 项</h2><p class="section-note">仅列缺少跟进负责人的生产及售后事项。生产未结缺期限 '
+            + _esc(counts.get("missing_deadline", 0)) + ' 项，请结合完整事项补充期限，不重复列入待分派。</p>'
+            + ('<ul class="reference-list">' + ''.join(assignment_html) + '</ul>' if assignment_html else '<p class="muted">暂无缺少跟进负责人的事项。</p>') + '</section>'
+            + '<section id="unresolved"><h2>完整未结附录 · ' + str(len(unresolved)) + ' 项</h2><p class="section-note">包含更早发生且截至期末仍未结的全部生产事项。本期已展开的事项保留索引，点击事项标题查看完整情况。</p>'
+            + (''.join(unresolved_html) or '<p class="muted">按当前来源快照，本期末暂无未结生产事项。</p>') + '</section>'
+            + _management_after_sales_html(report) + ''.join(gap_html)
+            + '<section id="coverage"><h2>来源覆盖、媒体与统计限制</h2><p><strong>来源快照覆盖范围：</strong>'
+            + _brief_time(source_period.get("start")) + ' 至 ' + _brief_time(source_period.get("end") or source_period.get("cutoff"))
+            + '；来源群 ' + str(len(groups)) + ' 个；来源快照消息 ' + _esc(coverage.get("message_count", "未记录"))
+            + ' 条。</p><p class="section-note">' + _esc(coverage.get("range_note")) + '</p>' + group_html
+            + '<p><strong>媒体覆盖与缺失：</strong>' + _esc(_media_text(coverage.get("media")) or "未记录") + '</p><ul>'
+            + ''.join('<li>' + _paragraph(value) + '</li>' for value in report.get("limitations") or [SAMPLE_LIMITATION])
+            + '</ul></section><footer>本稿用于生产与售后跟进。正文保留来源定位；需核对原文时请查看完整HTML证据详情或本机台账。状态、反馈、阶段认可和最终验收分别记录。</footer></main></body></html>')
+
+
+_MANAGEMENT_REPORT_CSS = '''
+@page { size: A4 portrait; margin: 14mm 13mm; }
+* { box-sizing: border-box; }
+html { color-scheme: light; }
+body { margin: 0; color: #18212d; background: #f1f4f8; font: 16px/1.75 "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+main { max-width: 1000px; margin: 24px auto; padding: 34px 40px; background: #fff; }
+header { padding-bottom: 18px; border-bottom: 1px solid #ccd6e2; }
+h1 { font-size: 27px; line-height: 1.4; margin: 0 0 12px; }
+h2 { font-size: 21px; line-height: 1.5; margin: 32px 0 10px; break-after: avoid; }
+h3 { font-size: 17px; line-height: 1.5; margin: 0 0 6px; break-after: avoid; }
+h4 { font-size: 16px; margin: 16px 0 6px; break-after: avoid; }
+p { margin: 8px 0; orphans: 3; widows: 3; }
+a { color: #235884; text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible { outline: 2px solid #235884; outline-offset: 3px; }
+::selection { color: #18212d; background: #dbe9f6; }
+.meta, .muted, .section-note, .locators { color: #526175; }
+.meta, .item-meta { font-size: 14px; }
+.locators { font-size: 12px; line-height: 1.7; }
+.section-note, .muted { font-size: 14px; }
+.notice { padding: 10px 12px; background: #fff5df; color: #70421b; }
+.overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 14px 0 18px; border-top: 1px solid #ccd6e2; }
+.overview div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; border-bottom: 1px solid #dce3ec; padding: 9px 12px 9px 0; }
+.overview dt { color: #526175; font-size: 13px; } .overview dd { margin: 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.report-item { padding: 18px 0; border-bottom: 1px solid #dce3ec; }
+.report-item h3, .report-item .item-meta, .event-label { break-after: avoid; }
+.event-label { color: #235884; font-size: 13px; font-weight: 600; }
+.report-item, .reference-list li, .person-block { overflow-wrap: anywhere; word-break: normal; }
+.reference-list { margin: 8px 0; padding-left: 24px; }
+.reference-list li { padding: 7px 0; }
+.report-nav { display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 16px; font-size: 14px; }
+.person-block { padding: 14px 0 6px; border-bottom: 1px solid #dce3ec; }
+.toolbar { margin-bottom: 18px; } button { font: inherit; padding: 7px 14px; color: #235884; border: 1px solid #a8bacd; border-radius: 6px; background: #fff; cursor: pointer; }
+button:hover { background: #eaf0f7; } footer { margin-top: 32px; border-top: 1px solid #ccd6e2; padding-top: 12px; color: #526175; font-size: 13px; }
+@media (max-width: 600px) { main { margin: 0; padding: 22px 16px; } h1 { font-size: 23px; } h2 { font-size: 20px; } .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); } .overview div { display: block; } .overview dd { margin-top: 3px; } }
+@media print { body { color: #18212d; background: #fff; font-size: 10.5pt; line-height: 1.6; } main { max-width: none; margin: 0; padding: 0; } .toolbar, .report-nav { display: none; } h1 { font-size: 19pt; } h2 { font-size: 14pt; margin-top: 18pt; } h3 { font-size: 11.5pt; } h4 { font-size: 10.5pt; } p { margin: 4px 0; } .meta, .muted, .section-note, .item-meta { font-size: 9pt; } .locators { font-size: 8pt; line-height: 1.45; } .overview dt { font-size: 9pt; } .overview dd { font-size: 11pt; } .report-item { padding: 8pt 0; break-inside: auto; } .reference-list li { break-inside: avoid; padding: 4px 0; } a { color: inherit; text-decoration: none; } footer { font-size: 8pt; } }
+'''
+
+
 def render_report_brief_html(report: dict, completed_only: bool = False) -> str:
-    """领导版只列需要决策的重点；完成事项可按日期单独下载。"""
+    """默认输出完整管理日报；完成事项单独导出仍保持阶段与现场反馈口径。"""
+    if not completed_only:
+        return _render_management_report_html(report)
     period = report.get("period") or {}
     counts = report.get("counts") or {}
     coverage = report.get("coverage") or {}
     source_period = coverage.get("source_period") or {}
     sections = report.get("sections") or {}
-    cards = "".join('<div class="metric"><b>' + _esc(counts.get(key, 0)) + '</b><span>' + label + '</span></div>'
-                    for key, label in (("new", "本期新增"), ("stage_confirmed", "业务认可阶段"),
-                                       ("work_reported", "现场完成反馈"), ("unresolved", "台账待结")))
-    attention = sections.get("attention") or []
-    attention_html = '<ul class="attention">' + "".join(
-        '<li><strong>' + _brief_text(item.get("title"), 48) + '</strong>：'
-        + _brief_text(item.get("next_step"), 65) + '<br><span class="muted">'
-        + _brief_text(owner_description(item), 72) + '</span></li>' for item in attention[:5]) + '</ul>'
-    if not attention:
-        attention_html = '<p class="muted">暂无需优先列示的事项。</p>'
     completed = []
     for key, field, label in (("stage_confirmed", "stage_confirmation", "业务认可阶段"),
                               ("work_reported", "work_completion", "现场完成反馈")):
         completed.extend((item, item.get(field) or {}, label) for item in sections.get(key) or [])
     completed.sort(key=lambda row: _text(row[1].get("time")), reverse=True)
-    displayed = completed if completed_only else completed[:6]
     completed_html = '<ol class="attention">' + ''.join(
         '<li data-item-id="' + _esc(item.get("id")) + '"><strong>'
         + _esc(label) + ' · ' + _brief_text(item.get("title"), 53) + '</strong>：'
         + _brief_text(event.get("scope"), 95)
         + '<br><span class="muted">' + _esc(event.get("time"))
         + ' · 定位 ' + _esc(event.get("locator"))
-        + '</span></li>' for item, event, label in displayed) + '</ol>' if displayed else '<p class="muted">本期暂无有来源定位的完成或认可反馈。</p>'
-    if not completed_only and len(completed) > 6:
-        completed_html += '<p class="muted">另有 ' + str(len(completed) - 6) + ' 项，见同日“已完成事项”单独导出。</p>'
-    # 领导版只显示真正影响当日判断的覆盖缺口；全部限制保存在详情和CSV。
+        + '</span></li>' for item, event, label in completed) + '</ol>' if completed else '<p class="muted">本期暂无有来源定位的完成或认可反馈。</p>'
     media_note = _media_text(coverage.get("media")) or "媒体覆盖未记录"
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>'
             + _esc(report.get("title")) + ' · 管理简报</title><style>' + '''
@@ -533,17 +757,15 @@ th { background: #eaf0f7; } thead { display: table-header-group; } tr { break-in
 footer { border-top: 1px solid #ccd6e2; margin-top: 9px; padding-top: 5px; font-size: 9px; color: #526175; }
 @media screen { body { background: #f1f4f8; } main { background: white; padding: 24px; } }
 </style></head><body><main>'''
-            + '<h1>' + _esc(report.get("title")) + (' · 已完成事项' if completed_only else ' · 领导简报') + '</h1><p class="meta">版本 V'
+            + '<h1>' + _esc(report.get("title")) + ' · 已完成事项</h1><p class="meta">版本 V'
             + _esc(report.get("version")) + ' · 报告日期：' + _esc(period.get("start")) + ' 至 '
             + _esc(period.get("end")) + '（中国自然日）<br>来源快照生成：'
             + _brief_time(report.get("source_generated_at")) + ' · 快照统计截止：'
             + _brief_time(coverage.get("source_cutoff")) + '</p><p class="notice">'
             + (_esc(report['notification_label']) + '；内容固定为发送时归档版本。<br>' if report.get('notification_label') else '')
-            + ('下列为有原消息定位的业务口头认可或现场完成反馈，按所述阶段记录；不代表整单完工或客户最终验收。'
-               if completed_only else '领导版只列当期完成节点与优先待办；详细历史台账、证据和全部限制见HTML、CSV及看板。')
+            + '下列为有原消息定位的业务口头认可或现场完成反馈，按所述阶段记录；不代表整单完工或客户最终验收。'
             + '</p>'
-            + ('' if completed_only else '<div class="metrics">' + cards + '</div><h2>需要关注（最多5项）</h2>' + attention_html)
-            + '<h2>' + ('本期已完成 / 已确认阶段' if completed_only else '本期完成节点（最多6项）') + '</h2>'
+            + '<h2>本期已完成 / 已确认阶段</h2>'
             + completed_html + '<h2>范围与缺口</h2><div class="coverage"><p><strong>来源快照覆盖范围：</strong>'
             + _brief_time(source_period.get("start")) + ' 至 '
             + _brief_time(source_period.get("end") or source_period.get("cutoff"))
@@ -610,12 +832,16 @@ def render_report_csv(report: dict, completed_only: bool = False) -> str:
             values.extend(event.get(key) for key in ("time", "scope", "locator"))
         writer.writerow([_csv_cell(value) for value in values])
     for case in ([] if completed_only else (report.get("after_sales") or {}).get("cases", [])):
+        case_evidence = "\n\n".join(
+            " | ".join(_text(entry.get(key)) for key in ("source_id", "source_ref", "time", "sender", "text"))
+            for entry in (case.get("evidence") or [])
+        )
         values = ["售后当前台账附录", period.get("start"), period.get("end"), case.get("id"),
                   case.get("observed"), case.get("category"), case.get("status"), case.get("owner"),
                   "", case.get("period"), case.get("progress_at"), "", case.get("handling"), case.get("next_action"),
                   "after_sales", case.get("company"), "历史记录待复核", ""]
         values.extend([""] * len(memberships))
-        values.extend(["当前售后台账附录，不计报告期内新增故障", case.get("evidence"), case.get("period"), "", "", "", "已给建议/资料已发/当次恢复不等于完成验收", report.get("version")])
+        values.extend(["当前售后台账附录，不计报告期内新增故障", case_evidence, case.get("period"), "", "", "", "已给建议/资料已发/当次恢复不等于完成验收", report.get("version")])
         values.append(owner_description(case, detail=True))
         values.extend([""] * 6)
         writer.writerow([_csv_cell(value) for value in values])

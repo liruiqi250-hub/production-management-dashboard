@@ -7,12 +7,39 @@ import json
 import secrets
 import sqlite3
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 
 TZ = timezone(timedelta(hours=8))
 STATUSES = {"待确认", "待处理", "处理中", "待验证", "已解决"}
+
+
+class ConflictError(ValueError):
+    """乐观并发检查发现记录已被其他人更新时抛出。"""
+
+
+def _parse_iso(value):
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt if dt.tzinfo else dt.replace(tzinfo=TZ)
+    except ValueError:
+        return None
+
+
+def later_time(first, second):
+    """按实际时间瞬间比较两个ISO时间字符串，返回较晚者的原串。"""
+    dt1, dt2 = _parse_iso(first), _parse_iso(second)
+    if dt1 and dt2:
+        return first if dt1 >= dt2 else second
+    if dt1:
+        return first
+    if dt2:
+        return second
+    return (first or "") >= (second or "") and first or second
 
 
 def now():
@@ -73,16 +100,9 @@ class Store:
         with self.connect() as conn:
             if conn.execute("SELECT count(*) FROM users").fetchone()[0]:
                 return
-            credentials = []
             for username, display, role in [("liruiqi", "李睿琪", "admin"), ("zengyue", "曾悦", "viewer")]:
-                password = secrets.token_urlsafe(15)
-                salt = secrets.token_hex(16)
-                conn.execute("INSERT INTO users(username,display_name,role,salt,password_hash,active,must_change_password) VALUES(?,?,?,?,?,1,1)",
-                             (username, display, role, salt, password_hash(password, salt)))
-                label = "李睿琪管理" if role == "admin" else "厂长查看"
-                credentials.append(f"{display}（{label}）\n账号：{username}\n初始密码：{password}\n")
-        note = "生产管理看板 V0.2.0 本机初始账号\n请妥善保管此文件，可在登录后修改密码。不要把账号文件或API令牌上传代码仓库。\n\n" + "\n".join(credentials)
-        (self.private / "初始账号_V0.2.0.txt").write_text(note, encoding="utf-8")
+                conn.execute("INSERT INTO users(username,display_name,role,salt,password_hash,active,must_change_password) "
+                             "VALUES(?,?,?,?,?,1,0)", (username, display, role, secrets.token_hex(16), "!"))
 
     def login(self, username, password):
         with self.connect() as conn:
@@ -102,7 +122,7 @@ class Store:
         return {"username": user["username"], "display_name": user["display_name"], "role": user["role"],
                 "must_change_password": bool(user["must_change_password"])}
 
-    def authenticate(self, token, api=False):
+    def authenticate(self, token, api=False, *, dingtalk=False):
         with self.connect() as conn:
             if api:
                 row = conn.execute("""SELECT u.*,t.id token_id FROM api_tokens t JOIN users u ON u.username=t.username
@@ -110,9 +130,11 @@ class Store:
             else:
                 row = conn.execute("""SELECT u.*,s.csrf FROM sessions s JOIN users u ON u.username=s.username
                   WHERE s.token_hash=? AND s.expires>? AND u.active=1""", (digest(token), now())).fetchone()
-            if not row or (api and row["must_change_password"]):
+            if not row or (api and row["must_change_password"] and not (dingtalk and token.startswith("dino_ding_"))):
                 return None
             result = self.safe_user(row)
+            if dingtalk:
+                result["must_change_password"] = False
             result["auth_type"] = "api" if api else "session"
             result["csrf"] = None if api else row["csrf"]
             return result
@@ -142,24 +164,26 @@ class Store:
             return [{**dict(r), "must_change_password": bool(r["must_change_password"])} for r in
                     conn.execute("SELECT username,display_name,role,active,must_change_password FROM users ORDER BY username")]
 
-    def create_user(self, username, display_name, role):
+    def create_user(self, username, display_name, role, *, passwordless=False, actor="admin"):
         import re
         if not re.fullmatch(r"[a-zA-Z0-9_-]{3,32}", username):
             raise ValueError("账号用3至32位字母、数字、下划线或短横线")
         if not display_name.strip() or len(display_name) > 40 or role not in {"viewer", "editor"}:
             raise ValueError("姓名或权限无效；可授权查看或处理事项")
-        password, salt = secrets.token_urlsafe(15), secrets.token_hex(16)
+        password, salt = None if passwordless else secrets.token_urlsafe(15), secrets.token_hex(16)
         with self.connect() as conn:
             if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
                 raise ValueError("该账号已存在")
-            conn.execute("INSERT INTO users(username,display_name,role,salt,password_hash,active,must_change_password) VALUES(?,?,?,?,?,1,1)",
-                         (username, display_name.strip(), role, salt, password_hash(password, salt)))
-        return {"username": username, "display_name": display_name.strip(), "role": role, "initial_password": password}
+            conn.execute("INSERT INTO users(username,display_name,role,salt,password_hash,active,must_change_password) VALUES(?,?,?,?,?,1,?)",
+                         (username, display_name.strip(), role, salt, password_hash(password, salt) if password else "!", int(bool(password))))
+            conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                         (now(), actor, "create_user", username, json.dumps({"role": role, "passwordless": bool(passwordless)}, ensure_ascii=False)))
+        return {"username": username, "display_name": display_name.strip(), "role": role, **({"initial_password": password} if password else {})}
 
     def disable_user(self, username):
         self.manage_user(username, {"active": False})
 
-    def manage_user(self, username, data):
+    def manage_user(self, username, data, *, actor="admin"):
         if not data or set(data) - {"active", "role"}:
             raise ValueError("仅支持启用/停用和查看/处理权限")
         if "active" in data and not isinstance(data["active"], bool):
@@ -177,6 +201,8 @@ class Store:
             conn.execute("UPDATE users SET " + ",".join(fields) + " WHERE username=?", (*values, username))
             conn.execute("DELETE FROM sessions WHERE username=?", (username,))
             conn.execute("UPDATE api_tokens SET revoked=1 WHERE username=?", (username,))
+            conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                         (now(), actor, "manage_user", username, json.dumps(data, ensure_ascii=False)))
 
     def reset_user_password(self, username):
         with self.connect() as conn:
@@ -205,17 +231,20 @@ class Store:
                          (now(), actor, "reset_all_passwords", json.dumps({"usernames": usernames}, ensure_ascii=False)))
             return usernames
 
-    def create_api_token(self, username, label, days):
+    def create_api_token(self, username, label, days, *, dingtalk=False):
         if not label.strip() or len(label) > 60 or days not in {7, 30, 90}:
             raise ValueError("填写令牌用途，并选择7、30或90天有效期")
-        token = "dino_" + secrets.token_urlsafe(36)
+        token = ("dino_ding_" if dingtalk else "dino_") + secrets.token_urlsafe(36)
         token_id = uuid.uuid4().hex
+        stamp = now()
         expires = (datetime.now(TZ) + timedelta(days=days)).isoformat(timespec="seconds")
         with self.connect() as conn:
             user = conn.execute("SELECT active,must_change_password FROM users WHERE username=?", (username,)).fetchone()
-            if not user or not user["active"] or user["must_change_password"]:
+            if not user or not user["active"] or (user["must_change_password"] and not dingtalk):
                 raise ValueError("请先修改本人初始密码，再生成只读令牌")
-            conn.execute("INSERT INTO api_tokens VALUES(?,?,?,?,?,?,0)", (token_id, digest(token), username, label.strip(), now(), expires))
+            conn.execute("INSERT INTO api_tokens VALUES(?,?,?,?,?,?,0)", (token_id, digest(token), username, label.strip(), stamp, expires))
+            conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                         (stamp, username, "create_api_token", token_id, json.dumps({"label": label.strip(), "days": days, "dingtalk": bool(dingtalk)}, ensure_ascii=False)))
         return {"id": token_id, "token": token, "expires": expires, "scope": "只读"}
 
     def api_tokens(self, username):
@@ -224,7 +253,11 @@ class Store:
 
     def revoke_api_token(self, username, token_id):
         with self.connect() as conn:
-            conn.execute("UPDATE api_tokens SET revoked=1 WHERE username=? AND id=?", (username, token_id))
+            cursor = conn.execute("UPDATE api_tokens SET revoked=1 WHERE username=? AND id=?", (username, token_id))
+            if cursor.rowcount:
+                conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                             (now(), username, "revoke_api_token", token_id, "{}"))
+            return bool(cursor.rowcount)
 
     def import_snapshot(self, snapshot, connection=None):
         from app.normalize import validate_snapshot
@@ -250,15 +283,15 @@ class Store:
                         for key in ("status", "closed_at", "closure_scope", "review_state", "completion_source", "completed_by", "completed_by_name"):
                             if key in old:
                                 merged[key] = old[key]
-                    if old.get("progress_at") and old["progress_at"] > (merged.get("progress_at") or ""):
+                    if old.get("progress_at") and later_time(old["progress_at"], merged.get("progress_at")) == old["progress_at"]:
                         for key in ("progress_at", "progress_note", "progress_locator"):
                             if key in old:
                                 merged[key] = old[key]
                     if old.get("stage_confirmation") and (not merged.get("stage_confirmation") or
-                            old["stage_confirmation"]["time"] > merged["stage_confirmation"]["time"]):
+                            later_time(old["stage_confirmation"]["time"], merged["stage_confirmation"]["time"]) == old["stage_confirmation"]["time"]):
                         merged["stage_confirmation"] = old["stage_confirmation"]
                     if old.get("work_completion") and (not merged.get("work_completion") or
-                            old["work_completion"]["time"] > merged["work_completion"]["time"]):
+                            later_time(old["work_completion"]["time"], merged["work_completion"]["time"]) == old["work_completion"]["time"]):
                         merged["work_completion"] = old["work_completion"]
                     constrain_owner(merged, office)
                     conn.execute("UPDATE items SET base_json=? WHERE id=?", (json.dumps(merged, ensure_ascii=False), item["id"]))
@@ -271,6 +304,47 @@ class Store:
             metadata["imported_at"] = now()
             conn.execute("INSERT OR REPLACE INTO metadata VALUES('snapshot',?)", (json.dumps(metadata, ensure_ascii=False),))
         return {"inserted": inserted, "updated": updated}
+
+    def pending_summary(self, office_name):
+        """首页人员总览计数。读取超时时放弃摘要，让身份确认继续完成。"""
+        from app.office import canonical_name, office_policy
+
+        deadline = monotonic() + 0.12
+        try:
+            office = office_policy(self.workspace)
+            uri = self.path.resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+                conn.set_progress_handler(lambda: monotonic() >= deadline, 250)
+                # 有人工覆盖时以该值为准；显式置空的负责人不能回落到旧分派。
+                groups = conn.execute("""
+                    WITH ledger(sales, closed, base, changes) AS (
+                        SELECT 0, '已解决', base_json, override_json FROM items
+                        UNION ALL
+                        SELECT 1, '完成验收', base_json, override_json FROM after_sales
+                    ), effective AS (
+                        SELECT sales, closed,
+                            CASE WHEN json_type(changes, '$.status') IS NULL THEN json_extract(base, '$.status')
+                                 ELSE json_extract(changes, '$.status') END AS status,
+                            CASE WHEN json_type(changes, '$.owner') IS NULL THEN json_extract(base, '$.owner')
+                                 ELSE json_extract(changes, '$.owner') END AS owner,
+                            CASE WHEN json_type(changes, '$.include_in_total') IS NULL THEN json_extract(base, '$.include_in_total')
+                                 ELSE json_extract(changes, '$.include_in_total') END AS counted
+                        FROM ledger
+                    )
+                    SELECT sales, owner, count(*) FROM effective
+                    WHERE status IS NOT closed AND (sales = 0 OR (counted = 1 AND status != '待并案'))
+                    GROUP BY sales, owner
+                """).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+        if monotonic() >= deadline:
+            return None
+        production = sum(count for sales, _, count in groups if not sales)
+        after_sales = sum(count for sales, _, count in groups if sales)
+        mine = (sum(count for _, owner, count in groups if canonical_name(owner, office) == office_name)
+                if office_name else None)
+        return {'open_total': production + after_sales, 'production_open': production,
+                'after_sales_open': after_sales, 'mine_open': mine}
 
     def snapshot(self):
         from app.briefs import list_summary
@@ -294,27 +368,27 @@ class Store:
                 manual_evidence = overrides.pop("manual_evidence", [])
                 source_last_seen = base["last_seen"]
                 base.update(overrides)
-                if source_progress and source_progress > (base.get("progress_at") or ""):
+                if source_progress and (not base.get("progress_at") or later_time(source_progress, base.get("progress_at")) == source_progress):
                     base["progress_at"] = source_progress
                 base["source_last_seen"] = source_last_seen
                 if isinstance(base.get("review_state"), str):
                     base["review_state"] = base["review_state"].replace("副厂", "李睿琪")
                 if overrides.get("manual_updated_at"):
-                    base["last_seen"] = max(source_last_seen, overrides["manual_updated_at"])
+                    base["last_seen"] = later_time(source_last_seen, overrides["manual_updated_at"])
                 base["evidence"] = base.get("evidence", []) + manual_evidence
                 registered = registered_confirmations.get(base["id"])
                 if registered and any(e.get("locator") == registered.get("locator") and
                                       e.get("time") == registered.get("time") and
                                       e.get("text") == registered.get("text") for e in base["evidence"]):
                     existing_confirmation = base.get("stage_confirmation")
-                    if not existing_confirmation or registered["time"] > existing_confirmation["time"]:
+                    if not existing_confirmation or later_time(registered["time"], existing_confirmation["time"]) == registered["time"]:
                         base["stage_confirmation"] = {key: registered[key] for key in ("time", "locator", "scope")}
                 reported = registered_work.get(base["id"])
                 if reported and any(e.get("locator") == reported.get("locator") and
                                     e.get("time") == reported.get("time") and
                                     e.get("text") == reported.get("text") for e in base["evidence"]):
                     existing_completion = base.get("work_completion")
-                    if not existing_completion or reported["time"] > existing_completion["time"]:
+                    if not existing_completion or later_time(reported["time"], existing_completion["time"]) == reported["time"]:
                         base["work_completion"] = {key: reported[key] for key in ("time", "locator", "scope")}
                 base["list_summary"] = list_summary(base, briefs.get(base["id"]))
                 base["priority"] = priority(base)
@@ -344,6 +418,9 @@ class Store:
                          (json.dumps(saved, ensure_ascii=False),))
 
     def update_item(self, item_id, changes, username):
+        changes = dict(changes or {})
+        has_expected = "expected_updated_at" in changes
+        expected_updated_at = changes.pop("expected_updated_at", None)
         with self.connect() as conn:
             actor = conn.execute("SELECT username,role,display_name FROM users WHERE username=? AND active=1", (username,)).fetchone()
         if not actor:
@@ -359,6 +436,8 @@ class Store:
             raise ValueError("状态无效")
         if any(v is not None and not isinstance(v, str) for v in changes.values()):
             raise ValueError("字段必须为文字或空值")
+        if has_expected and expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            raise ValueError("字段必须为文字或空值")
         for key, limit in [("owner", 80), ("deadline", 200), ("closure_scope", 2000), ("closure_note", 2000)]:
             if len(changes.get(key) or "") > limit:
                 raise ValueError("字段内容过长")
@@ -368,34 +447,48 @@ class Store:
             if not row:
                 raise KeyError("事项不存在")
             base, overrides = json.loads(row["base_json"]), json.loads(row["override_json"])
+            if has_expected and (overrides.get("manual_updated_at") or "") != (expected_updated_at or ""):
+                raise ConflictError("该事项已被其他人员更新，请刷新后再保存")
             actor = require_item_edit(conn, username, base, overrides, changes, self.workspace)
             from app.ownership import manual_owner
             from app.office import office_policy
             manual_owner(base, overrides, changes, {"username": username, "display_name": actor["display_name"]}, office=office_policy(self.workspace))
+            stamp = now()
             note = changes.pop("closure_note", "") or ""
             if note.strip() in {"好", "好的", "收到", "OK", "ok", "安排", "已阅", "查看"}:
                 raise ValueError("请填写实际处理内容，收悉或安排不能重新计时")
             if note.strip():
-                overrides["progress_at"] = now()
-                overrides.setdefault("progress_notes", []).append({"time": now(), "username": username, "name": actor["display_name"], "note": note.strip()})
+                overrides["progress_at"] = stamp
+                overrides.setdefault("progress_notes", []).append({"time": stamp, "username": username, "name": actor["display_name"], "note": note.strip()})
             current_status = overrides.get("status", base["status"])
             current_scope = overrides.get("closure_scope", base.get("closure_scope"))
-            changing_closed_scope = changes.get("status", current_status) == "已解决" and "closure_scope" in changes and changes["closure_scope"] != current_scope
-            if changes.get("status") == "已解决" or changing_closed_scope:
-                changes["closed_at"] = now()
+            target_status = changes.get("status", current_status)
+            newly_closed = (current_status != "已解决" and target_status == "已解决")
+            changing_closed_scope = (current_status == "已解决" and target_status == "已解决" and "closure_scope" in changes and changes["closure_scope"] != current_scope)
+            if newly_closed or changing_closed_scope:
+                existing_closed_at = overrides.get("closed_at", base.get("closed_at"))
+                if newly_closed or not existing_closed_at:
+                    changes["closed_at"] = stamp
                 changes["review_state"] = "李睿琪已复核" if is_admin else "员工手工补录完成"
                 changes["completion_source"] = "manual"
                 changes["completed_by"] = username
                 changes["completed_by_name"] = actor["display_name"]
                 changes["closure_scope"] = changes.get("closure_scope") or (current_scope if current_status == "已解决" else None) or ("仅本事项所述工作，人工补录完成；以完成说明为准" if note.strip() else "仅本事项所述工作，人工标记完成；未填写补充说明")
-                overrides.setdefault("manual_evidence", []).append({"locator": "manual:" + uuid.uuid4().hex, "time": now(), "sender": actor["display_name"], "text": note.strip() or "看板人工标记已完成，未填写补充说明；不代表聊天确认或客户验收"})
-            elif "status" in changes:
+                overrides.setdefault("manual_evidence", []).append({"locator": "manual:" + uuid.uuid4().hex, "time": stamp, "sender": actor["display_name"], "text": note.strip() or "看板人工标记已完成，未填写补充说明；不代表聊天确认或客户验收"})
+            elif "status" in changes and target_status != "已解决":
                 changes["closed_at"] = None
+                changes["completion_source"] = None
+                changes["completed_by"] = None
+                changes["completed_by_name"] = None
+                if "closure_scope" not in changes:
+                    changes["closure_scope"] = None
                 changes["review_state"] = "李睿琪人工更新" if is_admin else "处理人员更新，待李睿琪复核"
+            elif note.strip():
+                overrides.setdefault("manual_evidence", []).append({"locator": "manual:" + uuid.uuid4().hex, "time": stamp, "sender": actor["display_name"], "text": note.strip()})
             overrides.update(changes)
-            overrides["manual_updated_at"] = now()
+            overrides["manual_updated_at"] = stamp
             conn.execute("UPDATE items SET override_json=? WHERE id=?", (json.dumps(overrides, ensure_ascii=False), item_id))
-            conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)", (now(), username, "update_item", item_id, json.dumps({**changes, "closure_note": note}, ensure_ascii=False)))
+            conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)", (stamp, username, "update_item", item_id, json.dumps({**changes, "closure_note": note}, ensure_ascii=False)))
         return next(i for i in self.snapshot()["items"] if i["id"] == item_id)
 
     def add_item(self, data, username):

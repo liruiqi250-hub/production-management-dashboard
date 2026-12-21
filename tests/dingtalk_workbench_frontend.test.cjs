@@ -9,9 +9,9 @@ const vm = require('node:vm');
 // 直接执行页面发布的鉴权函数及启动分支，避免复制实现掩盖回归。
 const appSource = fs.readFileSync(path.join(__dirname, '..', 'web', 'app.js'), 'utf8');
 const authStart = appSource.indexOf('let dingtalkInfo=');
-const bootStart = appSource.indexOf('if(/DingTalk/i.test(navigator.userAgent))', authStart);
+const bootStart = appSource.indexOf('async function bootLogin()', authStart);
 assert.ok(authStart >= 0 && bootStart > authStart, '必须找到页面实际钉钉鉴权与启动分支');
-const authSource = appSource.slice(authStart, bootStart);
+const authSource = appSource.slice(appSource.indexOf('const dashboardLinks='), appSource.indexOf('const reportLinkKey=')) + appSource.slice(authStart, bootStart);
 const bootSource = appSource.slice(bootStart);
 
 function harness(options = {}) {
@@ -44,8 +44,9 @@ function harness(options = {}) {
   const context = vm.createContext({
     $, URL, URLSearchParams, AbortController, navigator: { userAgent: options.browser ? 'Mozilla/5.0' : 'Mozilla/5.0 DingTalk/8.0.0' },
     location, history: { replaceState(_state, _title, url) { location.search = new URL(url, location.origin).search; } },
-    window: { DinoDingTalk: options.loadScript ? undefined : sdk },
+    window: { DinoDingTalk: options.loadScript ? undefined : sdk, addEventListener() {} },
     document: {
+      visibilityState: 'visible', addEventListener() {},
       createElement(tag) { assert.equal(tag, 'script'); return {}; },
       head: { append(script) {
         calls.push({ path: script.src, kind: 'script' });
@@ -88,7 +89,8 @@ function harness(options = {}) {
     async flush() { for (let count = 0; count < 24; count++) await Promise.resolve(); },
     async ready() { await context.authTest.loadDingTalk(); },
     run() { return context.authTest.workbenchLogin(); },
-    async boot() { await vm.runInContext(bootSource, context); },
+    // 启动之后还注册恢复事件，脚本最后一个表达式不再是启动Promise。
+    async boot() { vm.runInContext(bootSource, context); await new Promise(resolve => setImmediate(resolve)); },
     async fire(delay) {
       await this.flush();
       const pending = [...timers.entries()].find(([, value]) => value.delay === delay);
@@ -107,7 +109,7 @@ function assertFallback(value) {
   assert.equal(value.submit.textContent, '登录看板');
   assert.equal(value.element('dingtalk-login').textContent, '改用钉钉授权登录');
   assert.match(value.element('login-error').textContent, /改用钉钉授权登录/);
-  assert.match(value.element('login-error').textContent, /原账号登录/);
+  assert.doesNotMatch(value.element('login-error').textContent, /原账号登录/);
   assert.doesNotMatch(value.element('login-error').textContent, /重新打开|重新从|工作台重新/);
   assert.equal(value.loadCount, 0, '免登失败不能沿用旧会话读取业务数据');
   assert.equal(value.calls.filter(call => call.path === '/api/auth/dingtalk/workbench/login').length, 0);
@@ -134,13 +136,13 @@ test('服务端确认 OAuth 会话后启动只加载现有认证，不重新创�
   assert.equal(value.calls.filter(call => call.path.includes('/workbench/')).length, 0);
 });
 
-test('服务端确认 OAuth 待绑定后停在本人账号确认表单，不自动绑定或加载业务', async () => {
-  const value = harness({ info: { oauth_handoff: 'binding', binding_pending: true }, sdk: 'reject' }); await value.boot();
+test('服务端确认 OAuth 待绑定后停在申请码页面，不自动绑定或加载业务', async () => {
+  const value = harness({ info: { oauth_handoff: 'binding', binding_pending: true, approval_code:'ABCD12345678' }, sdk: 'reject' }); await value.boot();
   assert.equal(value.nativeCount, 0); assert.equal(value.loadCount, 0); assert.equal(value.showLoginCount, 1);
   assert.equal(value.element('dingtalk-binding').hidden, false);
   assert.equal(value.element('dingtalk-bind-confirm').checked, false);
   assert.equal(value.element('dingtalk-auto-screen').hidden, true);
-  assert.equal(value.submit.textContent, '仅用账号登录');
+  assert.equal(value.element('dingtalk-approval-code').textContent, 'ABCD12345678');
   assert.equal(value.element('login-error').textContent, '', '授权成功的绑定提示不能显示为红色错误');
   assert.equal(value.calls.filter(call => call.path.includes('/workbench/')).length, 0);
 });
@@ -152,16 +154,16 @@ test('伪造地址栏 OAuth 参数不能跳过当前钉钉身份确认', async (
 });
 
 test('无可信 handoff 时已有待绑定标记仍先确认端内当前人身份', async () => {
-  const value = harness({ info: { binding_pending: true } }); await value.ready(); await value.run();
+  const value = harness({ info: { binding_pending: true, approval_code:'ABCD12345678' } }); await value.ready(); await value.run();
   assert.equal(value.nativeCount, 1); assert.equal(value.loadCount, 1);
 });
 
-test('原生免登首次待绑定时仍由本人账号勾选确认，不自动加载业务', async () => {
-  const value = harness({ info: { binding_pending: true }, nativeBinding: true }); await value.ready(); await value.run();
+test('原生免登首次待绑定时仍由显示钉钉申请码，不自动加载业务', async () => {
+  const value = harness({ info: { binding_pending: true, approval_code:'ABCD12345678' }, nativeBinding: true }); await value.ready(); await value.run();
   assert.equal(value.nativeCount, 1); assert.equal(value.loadCount, 0); assert.equal(value.showLoginCount, 1);
   assert.equal(value.element('dingtalk-binding').hidden, false);
   assert.equal(value.element('dingtalk-bind-confirm').checked, false);
-  assert.equal(value.submit.textContent, '仅用账号登录');
+  assert.equal(value.element('dingtalk-approval-code').textContent, 'ABCD12345678');
 });
 
 test('原生 SDK 拒绝后显示受控诊断与授权重试，原生详细信息不进入界面', async () => {

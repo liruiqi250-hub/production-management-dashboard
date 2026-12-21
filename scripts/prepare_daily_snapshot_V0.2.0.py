@@ -20,6 +20,7 @@ if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
 from app.normalize import CHINA_TIME, MEDIA_FIELDS, SOURCE_GROUPS, VERSION, validate_snapshot
+from app.attachment_references import reference_kind, resolve_attachment
 
 
 KIND_PREFIX = {"image": "images", "voice": "voices", "video": "videos", "file": "files"}
@@ -66,19 +67,25 @@ def read_existing_metadata(workspace: Path) -> tuple[dict[str, Any], str]:
     return value, "只读SQLite metadata，与Store.snapshot使用同一份采集元数据；未写生产数据库"
 
 
-def _media_file(media: dict[str, Any], source_dir: Path, locator: str) -> dict[str, Any]:
+def _media_file(media: dict[str, Any], source_dir: Path, locator: str, workspace: Path = WORKSPACE) -> dict[str, Any]:
     path_text = media.get("path")
     if not isinstance(path_text, str) or not path_text:
         raise ValueError(f"媒体标记available=true却缺少path：{locator}")
-    path = (source_dir / path_text).resolve()
-    if not path.is_relative_to(source_dir.resolve()):
+    relative = Path(path_text)
+    if relative.is_absolute() or relative.drive or ".." in relative.parts:
         raise ValueError(f"媒体路径越出当前群导出目录：{locator} / {path_text}")
-    if not path.is_file():
-        raise ValueError(f"媒体标记available=true但文件不存在：{locator} / {path}")
-    size = path.stat().st_size
-    if size <= 0:
-        raise ValueError(f"导出媒体为空文件：{locator} / {path}")
-    sha256 = file_hash(path)
+    logical = source_dir / relative
+    try:
+        path = resolve_attachment(workspace, logical)
+        size = path.stat().st_size
+        if size <= 0:
+            raise ValueError(f"导出媒体为空文件：{locator} / {path}")
+        sha256 = file_hash(path)
+    except FileNotFoundError as error:
+        if reference_kind(workspace, logical) == "wechat_video":
+            return {"locator": locator, "kind": media["kind"], "relative_path": path_text,
+                    "available": False, "reason": "微信原视频已移除或变更，当前无法打开"}
+        raise ValueError(f"媒体标记available=true但文件不存在：{locator} / {logical}") from error
     # exporter_core._write_voice_from_row的voice_sha256计算对象是原始SILK数据；
     # 解码成功后只保留WAV，因此不能拿SILK摘要与WAV摘要作相等判断。
     if media.get("voice_sha256") and media.get("format") == "silk" and media["voice_sha256"] != sha256:
@@ -194,8 +201,13 @@ def build_daily_snapshot(manifest_path: Path, workspace: Path = WORKSPACE) -> tu
                     raise ValueError(f"媒体available必须是真假值：{locator}")
                 if media["available"]:
                     exported[kind] += 1
-                    verified_media = _media_file(media, source_path.parent, locator)
-                    media_files.append(verified_media)
+                    verified_media = _media_file(media, source_path.parent, locator, workspace)
+                    if verified_media["available"]:
+                        media_files.append(verified_media)
+                    else:
+                        media = {**media, "available": False, "reason": verified_media["reason"]}
+                        unavailable.append({"source_id": source_id, **verified_media})
+                        verified_media = None
                 else:
                     unavailable.append({"source_id": source_id, "locator": locator, "kind": kind,
                                         "reason": media.get("error") or media.get("reason") or "本机当前采集未提供可用缓存",

@@ -27,14 +27,13 @@ class HandoffTests(DingTalkFixture, unittest.TestCase):
         with self.store.connect() as conn:
             self.assertEqual(before, [tuple(row) for row in conn.execute("SELECT * FROM sessions ORDER BY token_hash")])
 
-    def test_binding_handoff_preserves_explicit_original_account_binding(self):
+    def test_binding_handoff_preserves_request_for_admin_approval(self):
         pending = self.callback()["pending"]
         ticket = self.ding.issue_oauth_handoff("binding", pending)
         self.assertEqual(self.ding.consume_oauth_handoff(ticket, pending=pending), "binding")
         self.assertTrue(self.ding.status(pending)["binding_pending"])
         self.assertFalse(self.ding.status(username="exampleuser")["bound"])
-        login = self.store.login("exampleuser", PASSWORD)
-        self.ding.bind_pending(pending, login["token"])
+        self.ding.approve_member("exampleuser", self.ding.status(pending)["approval_code"], "liruiqi")
         self.assertTrue(self.ding.status(username="exampleuser")["bound"])
 
     def test_forged_malformed_cross_cookie_and_cross_kind_handoffs_are_rejected(self):
@@ -71,11 +70,12 @@ class HandoffTests(DingTalkFixture, unittest.TestCase):
             self.assertEqual(self.ding.consume_oauth_handoff(ticket, session=session), "session")
 
     def test_current_session_and_pending_validity_are_rechecked(self):
+        self.bind()
         for change in ("DELETE FROM sessions", "UPDATE sessions SET expires='2000-01-01'", "UPDATE users SET active=0 WHERE username='exampleuser'"):
             with self.subTest(change=change):
                 with self.store.connect() as conn:
                     conn.execute("UPDATE users SET active=1 WHERE username='exampleuser'")
-                session = self.store.login("exampleuser", PASSWORD)["token"]
+                session = self.callback()["session"]["token"]
                 ticket = self.ding.issue_oauth_handoff("session", session)
                 with self.store.connect() as conn:
                     conn.execute(change)
@@ -128,7 +128,7 @@ class HandoffHttpTests(DingTalkHttpTests):
         self.assertEqual(value["user"]["username"], "exampleuser")
         self.assertFalse(value["user"]["permissions"]["manage_all"])
 
-    def test_first_binding_return_survives_status_then_explicit_password_bind(self):
+    def test_first_binding_return_survives_status_and_rejects_password_binding(self):
         cookie, jar = self.oauth_return("example-first-binding")
         pending = jar["dino_ding_binding"].value
         with patch.object(self.ding, "workbench_start") as native:
@@ -139,8 +139,8 @@ class HandoffHttpTests(DingTalkHttpTests):
         self.assertTrue(self.ding.status(pending)["binding_pending"])
         native.assert_not_called()
         status, _, _ = self.request("POST", "/api/login", {"username": "exampleuser", "password": PASSWORD, "bind_dingtalk": True}, cookie=cookie)
-        self.assertEqual(status, 200)
-        self.assertTrue(self.ding.status(username="exampleuser")["bound"])
+        self.assertEqual(status, 410)
+        self.assertFalse(self.ding.status(username="exampleuser")["bound"])
 
     def test_old_query_and_an_existing_session_cannot_create_handoff(self):
         session = self.bind()["token"]

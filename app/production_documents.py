@@ -201,7 +201,7 @@ def find_libreoffice():
     return console if console and console.is_file() else found
 
 
-def _convert_pdf(source, destination):
+def _convert_pdf(source, destination, *, timeout=240):
     renderer = find_libreoffice()
     if renderer is None:
         raise RuntimeError("未找到本机 LibreOffice，Excel 已保存；安装或配置后可重新生成实际打印预览。")
@@ -211,7 +211,7 @@ def _convert_pdf(source, destination):
                    "--headless", "--norestore", "--nodefault", "--nofirststartwizard",
                    "--convert-to", "pdf:calc_pdf_Export", "--outdir", str(destination.parent), str(source)]
         try:
-            process = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=240,
+            process = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError("本机 Excel 到 PDF 转换未完成，Excel 文件已保留。") from exc
@@ -227,7 +227,150 @@ def _convert_pdf(source, destination):
     return pages
 
 
-class ProductionDocuments:
+_pdf_page_lock = threading.Lock()
+
+
+def render_pdf_page(pdf, page, target, *, print_quality=False):
+    with _pdf_page_lock:
+        scale = 2.5 if print_quality else 1.5
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            pdfium = None
+        if pdfium is not None:
+            document = pdfium.PdfDocument(pdf if isinstance(pdf, bytes) else str(pdf))
+            try:
+                pdf_page = document[page - 1]
+                try:
+                    bitmap = pdf_page.render(scale=scale)
+                    try:
+                        image = bitmap.to_pil()
+                        try:
+                            image.save(target, "PNG")
+                        finally:
+                            image.close()
+                    finally:
+                        bitmap.close()
+                finally:
+                    pdf_page.close()
+            finally:
+                document.close()
+        else:
+            try:
+                import fitz
+            except ImportError as exc:
+                raise ValueError("PDF 已生成，缺少本机逐页图片预览组件。") from exc
+            with (fitz.open(stream=pdf, filetype="pdf") if isinstance(pdf, bytes) else fitz.open(pdf)) as document:
+                pixmap = document[page - 1].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                if hasattr(target, "write"):
+                    target.write(pixmap.tobytes("png"))
+                else:
+                    pixmap.save(target)
+
+
+class ProductionWorkbookRenderer:
+    """生成打印就绪的工作簿；仅访问指定的空白模板。"""
+
+    def __init__(self, templates):
+        self.templates = Path(templates)
+
+    def _template(self, kind):
+        path = self.templates / (kind + ".xlsx")
+        if not path.is_file():
+            raise ValueError(f"本机缺少{KINDS[kind]}模板，请提供公司正式模板。")
+        if path.resolve().parent != self.templates.resolve():
+            raise ValueError("模板路径校验失败。")
+        manifest = self.templates / "manifest.json"
+        if manifest.is_file():
+            data = json.loads(manifest.read_text("utf-8-sig"))
+            entry = next((entry for entry in data.get("templates", []) if entry.get("kind") == kind), None)
+            if entry and entry.get("template_sha256") and _sha(path) != entry["template_sha256"]:
+                raise ValueError(f"{KINDS[kind]}模板校验失败，请重新核对模板版本。")
+        return path
+
+    def _labels(self, record, pieces, target):
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, Side
+        from openpyxl.worksheet.page import PageMargins
+        from openpyxl.worksheet.pagebreak import Break
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "标签"
+        sheet.sheet_view.showGridLines = False
+        for column in "ABC":
+            sheet.column_dimensions[column].width = 34
+        border = Border(*[Side(style="thin", color="808080") for _ in range(4)])
+        buyer = str(record.get("fields", {}).get("buyer") or "")
+        for index, piece in enumerate(pieces):
+            row, column = index // 3 + 1, index % 3 + 1
+            chinese, english = _name_parts(piece.get("name"))
+            sequence = str(piece.get("sequence") or "")
+            content = f"买方信息：{buyer}\n序号：{sequence}\n产品名字：{chinese}\n{english}\n产品尺寸：{piece['piece_specification']}"
+            unit = str(piece.get("unit") or "")
+            if unit == "组":
+                content += "\n数量：1组（按组）"
+            elif unit:
+                content += "\n数量：1" + unit
+            cell = sheet.cell(row, column)
+            _write(sheet, cell.coordinate, content)
+            cell.font = Font(name="宋体", size=11)
+            cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            cell.border = copy(border)
+            sheet.row_dimensions[row].height = 185
+        sheet.page_setup.orientation = "portrait"
+        sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+        sheet.page_setup.fitToWidth = 1
+        sheet.page_setup.fitToHeight = 0
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_margins = PageMargins(left=0.25, right=0.25, top=0.25, bottom=0.25, header=0, footer=0)
+        sheet.print_area = f"A1:C{(len(pieces) + 2) // 3}"
+        for row in range(5, (len(pieces) + 2) // 3 + 1, 4):
+            sheet.row_breaks.append(Break(id=row - 1))
+        workbook.save(target)
+        workbook.close()
+
+    def _load_inspection_template(self, kind):
+        from openpyxl import load_workbook
+        return load_workbook(self._template(kind), keep_links=False)
+
+    def _inspection(self, kind, record, pieces, target):
+        workbook = self._load_inspection_template(kind)
+        original = workbook.active
+        fields = record.get("fields", {})
+        multipage = []
+        for index, piece in enumerate(pieces, 1):
+            sheet = _copy_sheet(workbook, original)
+            sheet.title = f"{index:03d}"
+            unit = str(piece.get("unit") or "")
+            suffix = "（按组）" if unit == "组" else ""
+            title = re.split(r"NO[.．]", str(original["A1"].value or ""), maxsplit=1, flags=re.I)[0]
+            _write(sheet, "A1", title + f"NO.共{len(pieces)}份 第{index}份  跟单 {fields.get('followup') or ''}{suffix}")
+            chinese, english = _name_parts(piece.get("name"))
+            name = "\n".join(value for value in (english, chinese) if value)
+            voltage = "\n".join(line for key in ("voltage", "plug") for line in str(fields.get(key) or "").splitlines() if line.strip())
+            specification = re.sub(r"\n\s*\n+", "\n", piece["piece_specification"])
+            mapping = ({"B2": fields.get("buyer"), "D2": fields.get("business_contact"), "F2": name,
+                        "I2": specification, "K2": "1组" if unit == "组" else 1, "M2": voltage}
+                       if kind == "fitter" else
+                       {"B2": fields.get("order_no"), "D2": fields.get("business_contact"), "F2": name,
+                        "H2": specification, "J2": "1组" if unit == "组" else 1, "L2": voltage})
+            for address, value in mapping.items():
+                _write(sheet, address, value)
+            row, slots = (15, 12) if kind == "fitter" else (6, 7)
+            for column in range(2, slots + 2):
+                _write(sheet, f"{chr(64 + column)}{row}", "")
+            for column, action in enumerate(_actions(piece.get("motions"), slots), 2):
+                _write(sheet, f"{chr(64 + column)}{row}", action)
+            if _adapt_print_content(sheet, original, row, kind):
+                multipage.append(str(index))
+        workbook.remove(original)
+        workbook.active = 0
+        workbook.save(target)
+        workbook.close()
+        return (["为保留可读字号，第" + "、".join(multipage) + "份采用连续跨页打印并重复表头；实际页数以PDF预览为准。"] if multipage else [])
+
+
+class ProductionDocuments(ProductionWorkbookRenderer):
     _registry_guard = threading.Lock()
     _locks = {}
     _active = {}
@@ -477,20 +620,6 @@ class ProductionDocuments:
         from app.production_order_intake import ProductionOrderIntake
         return ProductionOrderIntake(self.store).details(order_id)
 
-    def _template(self, kind):
-        path = self.templates / (kind + ".xlsx")
-        if not path.is_file():
-            raise ValueError(f"本机缺少{KINDS[kind]}模板，请提供公司正式模板。")
-        if path.resolve().parent != self.templates.resolve():
-            raise ValueError("模板路径校验失败。")
-        manifest = self.templates / "manifest.json"
-        if manifest.is_file():
-            data = json.loads(manifest.read_text("utf-8-sig"))
-            entry = next((entry for entry in data.get("templates", []) if entry.get("kind") == kind), None)
-            if entry and entry.get("template_sha256") and _sha(path) != entry["template_sha256"]:
-                raise ValueError(f"{KINDS[kind]}模板校验失败，请重新核对模板版本。")
-        return path
-
     @staticmethod
     def _public(record):
         result = {key: value for key, value in record.items() if key != "files"}
@@ -598,6 +727,7 @@ class ProductionDocuments:
             result["status"] = "ready"
             self._save(result)
             self.render_pdf(output_id)
+            result = self._get(output_id)
             self._touch(output_id)
             result = self._get(output_id)
             with self.store.connect() as conn:
@@ -606,88 +736,16 @@ class ProductionDocuments:
                               json.dumps(self._public(result), ensure_ascii=False)))
             return self._public(result)
         except Exception as exc:
+            if "xlsx" not in result["files"] and folder.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+            else:
+                latest = self._get(output_id)
+                if latest:
+                    result = latest
             result["status"] = "failed"
             result["error"] = str(exc)
             self._save(result)
             raise
-
-    def _labels(self, record, pieces, target):
-        from openpyxl import Workbook
-        from openpyxl.styles import Alignment, Border, Font, Side
-        from openpyxl.worksheet.page import PageMargins
-        from openpyxl.worksheet.pagebreak import Break
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "标签"
-        sheet.sheet_view.showGridLines = False
-        for column in "ABC":
-            sheet.column_dimensions[column].width = 34
-        border = Border(*[Side(style="thin", color="808080") for _ in range(4)])
-        buyer = str(record.get("fields", {}).get("buyer") or "")
-        for index, piece in enumerate(pieces):
-            row, column = index // 3 + 1, index % 3 + 1
-            chinese, english = _name_parts(piece.get("name"))
-            sequence = str(piece.get("sequence") or "")
-            content = f"买方信息：{buyer}\n序号：{sequence}\n产品名字：{chinese}\n{english}\n产品尺寸：{piece['piece_specification']}"
-            unit = str(piece.get("unit") or "")
-            if unit == "组":
-                content += "\n数量：1组（按组）"
-            elif unit:
-                content += "\n数量：1" + unit
-            cell = sheet.cell(row, column)
-            _write(sheet, cell.coordinate, content)
-            cell.font = Font(name="宋体", size=11)
-            cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-            cell.border = copy(border)
-            sheet.row_dimensions[row].height = 185
-        sheet.page_setup.orientation = "portrait"
-        sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
-        sheet.page_setup.fitToWidth = 1
-        sheet.page_setup.fitToHeight = 0
-        sheet.sheet_properties.pageSetUpPr.fitToPage = True
-        sheet.page_margins = PageMargins(left=0.25, right=0.25, top=0.25, bottom=0.25, header=0, footer=0)
-        sheet.print_area = f"A1:C{(len(pieces) + 2) // 3}"
-        for row in range(5, (len(pieces) + 2) // 3 + 1, 4):
-            sheet.row_breaks.append(Break(id=row - 1))
-        workbook.save(target)
-        workbook.close()
-
-    def _inspection(self, kind, record, pieces, target):
-        from openpyxl import load_workbook
-        workbook = load_workbook(self._template(kind), keep_links=False)
-        original = workbook.active
-        fields = record.get("fields", {})
-        multipage = []
-        for index, piece in enumerate(pieces, 1):
-            sheet = _copy_sheet(workbook, original)
-            sheet.title = f"{index:03d}"
-            unit = str(piece.get("unit") or "")
-            suffix = "（按组）" if unit == "组" else ""
-            title = re.split(r"NO[.．]", str(original["A1"].value or ""), maxsplit=1, flags=re.I)[0]
-            _write(sheet, "A1", title + f"NO.共{len(pieces)}份 第{index}份  跟单 {fields.get('followup') or ''}{suffix}")
-            chinese, english = _name_parts(piece.get("name"))
-            name = "\n".join(value for value in (english, chinese) if value)
-            voltage = "\n".join(line for key in ("voltage", "plug") for line in str(fields.get(key) or "").splitlines() if line.strip())
-            specification = re.sub(r"\n\s*\n+", "\n", piece["piece_specification"])
-            mapping = ({"B2": fields.get("buyer"), "D2": fields.get("business_contact"), "F2": name,
-                        "I2": specification, "K2": "1组" if unit == "组" else 1, "M2": voltage}
-                       if kind == "fitter" else
-                       {"B2": fields.get("order_no"), "D2": fields.get("business_contact"), "F2": name,
-                        "H2": specification, "J2": "1组" if unit == "组" else 1, "L2": voltage})
-            for address, value in mapping.items():
-                _write(sheet, address, value)
-            row, slots = (15, 12) if kind == "fitter" else (6, 7)
-            for column in range(2, slots + 2):
-                _write(sheet, f"{chr(64 + column)}{row}", "")
-            for column, action in enumerate(_actions(piece.get("motions"), slots), 2):
-                _write(sheet, f"{chr(64 + column)}{row}", action)
-            if _adapt_print_content(sheet, original, row, kind):
-                multipage.append(str(index))
-        workbook.remove(original)
-        workbook.active = 0
-        workbook.save(target)
-        workbook.close()
-        return (["为保留可读字号，第" + "、".join(multipage) + "份采用连续跨页打印并重复表头；实际页数以PDF预览为准。"] if multipage else [])
 
     def render_pdf(self, output_id):
         with self.hold(output_id):
@@ -756,36 +814,7 @@ class ProductionDocuments:
         folder = self.base / output_id / "previews"
         folder.mkdir(exist_ok=True)
         path = folder / (f"print-page-{page}.png" if print_quality else f"page-{page}.png")
-        scale = 2.5 if print_quality else 1.5
-        try:
-            import pypdfium2 as pdfium
-        except ImportError:
-            pdfium = None
-        if pdfium is not None:
-            document = pdfium.PdfDocument(str(pdf))
-            try:
-                pdf_page = document[page - 1]
-                try:
-                    bitmap = pdf_page.render(scale=scale)
-                    try:
-                        image = bitmap.to_pil()
-                        try:
-                            image.save(path, "PNG")
-                        finally:
-                            image.close()
-                    finally:
-                        bitmap.close()
-                finally:
-                    pdf_page.close()
-            finally:
-                document.close()
-        else:
-            try:
-                import fitz
-            except ImportError as exc:
-                raise ValueError("PDF 已生成，缺少本机逐页图片预览组件。") from exc
-            with fitz.open(pdf) as document:
-                document[page - 1].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).save(path)
+        render_pdf_page(pdf, page, path, print_quality=print_quality)
         result["files"][key] = self._record_file(path)
         self._save(result)
         return path

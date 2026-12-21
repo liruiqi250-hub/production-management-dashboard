@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote, unquote
 
+from tests.dingtalk_fixture import member_session
 from app.server import DashboardServer
 from app.store import Store, now, password_hash
 from tests.test_store_server import ResponseHeaders
@@ -104,9 +105,8 @@ class ProductionDocumentRouteTests(unittest.TestCase):
             connection.close()
 
     def login(self, username="liruiqi"):
-        status, body, headers = self.request("POST", "/api/login", {"username": username, "password": self.password})
-        self.assertEqual(status, 200)
-        return {"Cookie": "dino_session=" + headers.cookies["dino_session"].value, "X-CSRF-Token": json.loads(body)["csrf"]}
+        session = member_session(self.server, username)
+        return {"Cookie": "dino_session=" + session["token"], "X-CSRF-Token": session["csrf"]}
 
     def detail_path(self, order_id=None):
         return f"/api/production/orders/{order_id or self.order_id}/documents"
@@ -137,17 +137,23 @@ class ProductionDocumentRouteTests(unittest.TestCase):
             self.assert_error(self.request("POST", self.generate_path(), {"kind": "labels"}), 401)
             generate.assert_not_called()
 
-    def test_initial_password_requires_change_for_every_document_route(self):
+    def test_old_password_cookie_cannot_read_documents_even_with_valid_credentials(self):
         with self.store.connect() as connection:
             connection.execute("UPDATE users SET must_change_password=1 WHERE username='synthetic_editor'")
-        actor = self.login("synthetic_editor")
+        old = self.store.login("synthetic_editor", self.password)
+        actor = {"Cookie": "dino_session=" + old["token"], "X-CSRF-Token": old["csrf"]}
         for method, path, payload in (
             ("GET", self.detail_path(), None), ("GET", self.file_path(), None),
             ("GET", self.page_path(), None), ("POST", self.generate_path(), {"kind": "labels"}),
         ):
             with self.subTest(path=path):
-                error = self.assert_error(self.request(method, path, payload, actor), 403)
-                self.assertEqual(error["code"], "password_change_required")
+                self.assert_error(self.request(method, path, payload, actor), 401)
+        actor = self.login("synthetic_editor")
+        self.assertEqual(self.request("GET", self.detail_path(), headers=actor)[0], 200)
+        status, body, _ = self.request("POST", "/api/tokens", {"label":"合成只读","days":7}, actor)
+        self.assertEqual(status, 201)
+        bearer = {"Authorization":"Bearer " + json.loads(body)["token"]}
+        self.assertEqual(self.request("GET", self.detail_path(), headers=bearer)[0], 200)
 
     def test_personal_api_token_is_read_only(self):
         actor = self.login()

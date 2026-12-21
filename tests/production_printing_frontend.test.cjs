@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'production-documents.js'), 'utf8');
+const source = ['document-print-range.js', 'production-documents.js']
+  .map(file => fs.readFileSync(path.join(__dirname, '..', 'web', file), 'utf8')).join('\n');
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const flush = () => new Promise(resolve => setImmediate(resolve));
 

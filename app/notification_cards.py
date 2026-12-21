@@ -9,6 +9,13 @@ import uuid
 
 from app.store import Store, TZ
 from app.dingtalk_notifications import Notifications, summaries, day_of
+from app.report_presentation import display_text, first_sentences, markdown_text
+
+
+# 本地阅读预算；正式接口的msgParam总量另按UTF-8字节校验。
+CARD_TEXT_CHARACTERS = 1800
+CARD_TEXT_BYTES = 11000
+CARD_PARAM_BYTES = 15000
 
 
 def freeze_report(store, snapshot, end, label):
@@ -38,14 +45,47 @@ def load_report(store, ident):
 
 
 def card_body(text, origin, report_id):
-    lines = text.splitlines()
-    # 钉钉样式由官方客户端绘制；摘要正文限500字内，完整明细由按钮进入。
-    title = lines[0][:70]
-    chosen = [line for line in lines[1:] if not line.startswith(('打开看板：','三天计时','仅统计'))]
-    brief = '\n\n'.join(chosen)[:min(430,490-len(title))]
-    params = {'title': title, 'text': '### ' + title + '\n\n' + brief,
+    lines = display_text(text).splitlines()
+    if not lines:
+        raise ValueError('卡片正文不能为空')
+    if lines[0] == '【延迟更新】' and len(lines) > 1:
+        lines = [lines[0] + ' ' + lines[1], *lines[2:]]
+    title = first_sentences(lines[0], 70)
+    body_lines = [line for line in lines[1:] if not line.startswith(('打开看板：', '三天计时'))]
+    raw = '\n'.join(body_lines).strip()
+    paragraphs = [part.strip() for part in re.split(r'\n\s*\n', raw) if part.strip()]
+    if len(paragraphs) == 1 and len(paragraphs[0]) > CARD_TEXT_CHARACTERS:
+        paragraphs = [line for line in body_lines if line.strip()]
+    blocks, heading = [], ''
+    for part in paragraphs:
+        if part.startswith('#### ') and '\n' not in part:
+            heading = part
+            continue
+        if heading:
+            part = heading + '\n' + part
+            heading = ''
+        rows = part.splitlines()
+        if rows[0].startswith('#### ') and len(rows) > 1:
+            blocks.append(rows[0] + '\n\n' + '  \n'.join(rows[1:]))
+        else:
+            blocks.append('  \n'.join(rows))
+    header = '### ' + markdown_text(title)
+    note = '完整进展、全部未结及历史售后见详细日报。阶段确认不等于整单完工。'
+    omitted_note = '卡片仅展示部分完整段落，其余明细见详细日报和看板。'
+    chosen = []
+    for block in blocks:
+        candidate = '\n\n'.join([header, *chosen, block, omitted_note, note])
+        if len(candidate) > CARD_TEXT_CHARACTERS or len(candidate.encode('utf-8')) > CARD_TEXT_BYTES:
+            break
+        chosen.append(block)
+    if len(chosen) < len(blocks):
+        chosen.append(omitted_note)
+    brief = '\n\n'.join([header, *chosen, note])
+    params = {'title': title, 'text': brief,
               'actionTitle1': '打开看板', 'actionURL1': origin + '/',
               'actionTitle2': '下载日报 PDF', 'actionURL2': origin + '/?report=' + report_id}
+    if len(json.dumps(params, ensure_ascii=False).encode('utf-8')) >= CARD_PARAM_BYTES:
+        raise ValueError('卡片参数超过消息长度限制，请缩短入口地址或标题')
     return json.dumps({'notification_card': {'msgKey': 'sampleActionCard2', 'msgParam': params}}, ensure_ascii=False)
 
 
@@ -61,12 +101,12 @@ def operator_config(store):
         if value.get('operator_alerts_enabled') is not True:
             raise ValueError('李睿琪异常提醒未启用')
         credentials, routes = independent_sender(store, value)
-        origin = RemoteGateway(store).origin
+        origin = RemoteGateway(store).notification_origin
         if not origin:
             raise ValueError('通知看板入口尚未配置')
         return value, credentials, origin, routes['liruiqi']['user_id']
     credentials = DingTalkLogin(store).config
-    origin = RemoteGateway(store).origin
+    origin = RemoteGateway(store).notification_origin
     route = json.loads((folder / 'liruiqi_notification_route.json').read_text('utf-8'))
     if (not value.get('operator_alerts_enabled') or not credentials or not origin
             or value.get('robot_code') != credentials['client_id'] or route.get('username') != 'liruiqi'

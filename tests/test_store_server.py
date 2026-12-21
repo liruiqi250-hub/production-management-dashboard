@@ -1,6 +1,7 @@
 """临时数据库及隔离端口的权限、持久化回归；不读取真实账号或生产库。"""
 
 import copy
+import gzip
 import http.client
 import json
 import re
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from unittest.mock import patch
 
+from tests.dingtalk_fixture import member_session
 from app.normalize import MEDIA_FIELDS, SOURCE_GROUPS
 from app.reports import build_report
 from app.server import DashboardServer
@@ -94,15 +96,61 @@ class StoreServerTests(unittest.TestCase):
             connection.close()
 
     def login(self, username="liruiqi"):
-        status, body, headers = self.request("POST", "/api/login", {"username": username, "password": self.password})
-        self.assertEqual(status, 200)
-        result = json.loads(body)
-        return {"Cookie": "dino_session=" + headers.cookies["dino_session"].value, "X-CSRF-Token": result["csrf"]}
+        session = member_session(self.server, username)
+        return {"Cookie": "dino_session=" + session["token"], "X-CSRF-Token": session["csrf"]}
 
     def token(self, headers):
         status, body, _ = self.request("POST", "/api/tokens", {"label": "虚构测试令牌", "days": 7}, headers)
         self.assertEqual(status, 201)
         return json.loads(body)
+
+    def test_optional_home_summary_counts_current_user_and_manual_changes(self):
+        path = '/api/me?summary=1'
+        self.assertEqual(self.request('GET', path)[0], 401)
+        with self.store.connect() as conn:
+            for key, status, owner, counted, changes in [
+                ('reopened', '完成验收', 'zhangying', True, {'status': '待检查'}),
+                ('excluded', '待并案', '张英', False, {}),
+                ('closed', '待检查', '张英', True, {'status': '完成验收'}),
+                ('unassigned', '待检查', '张英', True, {'owner': None}),
+                ('recounted', '待检查', '名单外人员', False, {'include_in_total': True}),
+            ]:
+                values = {'status': status, 'owner': owner, 'include_in_total': counted}
+                conn.execute('INSERT INTO after_sales VALUES(?,?,?)', (key, json.dumps(values), json.dumps(changes)))
+        editor = self.login('test_editor')
+        for username, owned in [('test_editor', 2), ('liruiqi', 0), ('test_viewer', None)]:
+            headers = editor if username == 'test_editor' else self.login(username)
+            status, body, reply = self.request('GET', path, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply['Cache-Control'], 'no-store')
+            self.assertEqual(json.loads(body)['summary'], {
+                'production_open': 1, 'after_sales_open': 3, 'open_total': 4, 'mine_open': owned})
+        with self.store.connect() as conn:
+            conn.execute('UPDATE items SET override_json=?', (json.dumps({'status': '已解决'}),))
+        self.assertEqual(json.loads(self.request('GET', path, headers=editor)[1])['summary'], {
+            'production_open': 0, 'after_sales_open': 3, 'open_total': 3, 'mine_open': 1})
+        with patch.object(self.store, 'pending_summary', side_effect=AssertionError('unrequested summary')):
+            self.assertNotIn('summary', json.loads(self.request('GET', '/api/me', headers=editor)[1]))
+
+    def test_home_summary_timeout_preserves_identity_response(self):
+        editor = self.login('test_editor')
+        original = json.loads(self.request('GET', '/api/me', headers=editor)[1])
+        with patch('app.store.monotonic', side_effect=[0] + [1] * 1024):
+            status, body, _ = self.request('GET', '/api/me?summary=1', headers=editor)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), original)
+
+    def test_navigation_entry_pages_do_not_expose_data_before_login(self):
+        for path in ("/quality-labels", "/after-sales/"):
+            with self.subTest(path=path):
+                status, body, headers = self.request("GET", path)
+                self.assertEqual(status, 200)
+                self.assertTrue(headers["Content-Type"].startswith("text/html"))
+                self.assertIn(b'id="dingtalk-login"', body)
+                self.assertNotIn(b'type="password"', body)
+                self.assertNotIn(b"SYNTHETIC-001", body)
+        for path in ("/api/after-sales", "/api/production"):
+            self.assertEqual(self.request("GET", path)[0], 401)
 
     def test_anonymous_data_and_reports_denied(self):
         for path in ("/api/v1/items", "/api/dashboard", "/api/users",
@@ -110,21 +158,55 @@ class StoreServerTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.request("GET", path)[0], 401)
 
-    def test_password_login_keeps_session_while_clearing_oauth_handoff(self):
-        status, body, headers = self.request("POST", "/api/login", {
-            "username": "test_editor", "password": self.password}, {"Cookie": "dino_ding_handoff=synthetic-old-handoff"})
+    def test_large_authenticated_snapshots_are_compressed_before_transport(self):
+        admin = self.login()
+        dashboard = synthetic_snapshot()
+        dashboard["items"][0]["evidence"][0]["text"] = "仅用于隔离传输测试的虚构资料。" * 12000
+        production = {"orders": [], "synthetic_padding": "虚构生产进度。" * 12000}
+        with patch.object(self.server.store, "snapshot", return_value=dashboard), \
+                patch.object(self.server.production, "snapshot", return_value=production):
+            for path in ("/api/dashboard", "/api/production"):
+                with self.subTest(path=path):
+                    plain_status, plain, plain_headers = self.request("GET", path, headers=admin)
+                    status, body, headers = self.request("GET", path, headers={**admin, "Accept-Encoding": "br, gzip, deflate"})
+                    self.assertEqual((plain_status, status), (200, 200))
+                    self.assertNotIn("Content-Encoding", plain_headers)
+                    self.assertEqual(headers["Content-Encoding"], "gzip")
+                    self.assertEqual(headers["Content-Length"], str(len(body)))
+                    self.assertEqual(headers["Vary"], "Accept-Encoding")
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+                    self.assertEqual(gzip.decompress(body), plain)
+                    self.assertLess(len(body), len(plain) // 4)
+
+    def test_json_compression_honors_client_encoding_quality(self):
+        admin = self.login()
+        payload = {"orders": [], "synthetic_padding": "虚构资料。" * 5000}
+        with patch.object(self.server.production, "snapshot", return_value=payload):
+            for accepted, compressed in (("gzip;q=0", False), ("br", False),
+                                         ("*;q=1, gzip;q=0", False), ("gzip;q=invalid", False),
+                                         ("gzip;q=0.5", True), ("GZIP; q=1.0", True), ("*;q=0.7", True)):
+                with self.subTest(accepted=accepted):
+                    status, body, headers = self.request("GET", "/api/production", headers={**admin, "Accept-Encoding": accepted})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers.get("Content-Encoding") == "gzip", compressed)
+                    decoded = gzip.decompress(body) if compressed else body
+                    self.assertEqual(json.loads(decoded), payload)
+                    self.assertEqual(int(headers["Content-Length"]), len(body))
+
+    def test_compression_does_not_bypass_auth_or_change_small_session_response(self):
+        status, body, headers = self.request("GET", "/api/dashboard", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(status, 401)
+        self.assertNotIn("Content-Encoding", headers)
+        self.assertIn("error", json.loads(body))
+        status, body, headers = self.request("GET", "/api/me", headers={**self.login(), "Accept-Encoding": "gzip"})
         self.assertEqual(status, 200)
-        cookies = headers.cookies
-        self.assertTrue(cookies["dino_session"].value)
-        self.assertEqual(cookies["dino_session"]["httponly"], True)
-        self.assertEqual(cookies["dino_ding_handoff"].value, "")
-        self.assertEqual(cookies["dino_ding_handoff"]["max-age"], "0")
-        result = json.loads(body)
-        session_headers = {"Cookie": "dino_session=" + cookies["dino_session"].value, "X-CSRF-Token": result["csrf"]}
-        status, body, _ = self.request("GET", "/api/me", headers=session_headers)
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["user"]["username"], "test_editor")
-        self.assertFalse(json.loads(body)["user"]["permissions"]["manage_all"])
+        self.assertNotIn("Content-Encoding", headers)
+        self.assertIn("csrf", json.loads(body))
+
+    def test_password_endpoint_returns_no_session(self):
+        status, _, headers = self.request("POST", "/api/login", {"username": "test_editor", "password": self.password})
+        self.assertEqual(status, 410)
+        self.assertNotIn("dino_session", headers.cookies)
 
     def test_draft_scripts_served_as_javascript_in_dependency_order(self):
         status, body, _ = self.request("GET", "/")
@@ -202,7 +284,7 @@ class StoreServerTests(unittest.TestCase):
                                ((datetime.now(TZ) - timedelta(seconds=1)).isoformat(), expired["id"]))
         self.assertEqual(self.request("GET", "/api/v1/items", headers={"Authorization": "Bearer " + expired["token"]})[0], 401)
         old_token = self.token(editor)
-        self.assertEqual(self.request("POST", "/api/password", {"old_password": self.password, "new_password": "Synthetic-New-Pass-456"}, editor)[0], 200)
+        self.store.change_password("test_editor", self.password, "Synthetic-New-Pass-456")
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/items", headers={"Authorization": "Bearer " + old_token["token"]})[0], 401)
         admin = self.login()
@@ -226,7 +308,7 @@ class StoreServerTests(unittest.TestCase):
         self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"active": False}, admin)[0], 200)
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/items", headers=original_bearer)[0], 401)
-        self.assertEqual(self.request("POST", "/api/login", {"username": "test_editor", "password": self.password})[0], 401)
+        self.assertEqual(self.request("POST", "/api/login", {"username": "test_editor", "password": self.password})[0], 410)
         self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"active": True}, admin)[0], 200)
         # 重新启用不能复活原登录或原令牌。
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
@@ -248,34 +330,13 @@ class StoreServerTests(unittest.TestCase):
         self.assertEqual(self.request("PATCH", "/api/users/liruiqi", {"active": False}, admin)[0], 400)
         self.assertEqual(self.request("GET", "/api/v1/items", headers=admin)[0], 200)
 
-    def test_admin_password_reset_revokes_old_credentials_and_protects_self(self):
+    def test_admin_creates_member_without_password_or_reset(self):
         admin = self.login()
-        editor = self.login("test_editor")
-        token = self.token(editor)
-        bearer = {"Authorization": "Bearer " + token["token"]}
-        reset_path = "/api/users/test_editor/reset-password"
-        for actor in (editor, self.login("zengyue"), bearer):
-            self.assertEqual(self.request("POST", reset_path, {"reset": True}, actor)[0], 403)
-        status, body, _ = self.request("POST", reset_path, {"reset": True}, admin)
-        self.assertEqual(status, 200)
-        reset_result = json.loads(body)
-        self.assertEqual(reset_result["username"], "test_editor")
-        new_password = reset_result["initial_password"]
-        self.assertNotEqual(new_password, self.password)
-        self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
-        self.assertEqual(self.request("GET", "/api/v1/items", headers=bearer)[0], 401)
-        self.assertEqual(self.request("POST", "/api/login", {"username": "test_editor", "password": self.password})[0], 401)
-        status, _, _ = self.request("POST", "/api/login", {"username": "test_editor", "password": new_password})
-        self.assertEqual(status, 200)
-        status, body, _ = self.request("GET", "/api/users", headers=admin)
-        self.assertEqual(status, 200)
-        self.assertNotIn(new_password, body.decode())
-        self.assertNotIn("password_hash", body.decode())
-        self.assertEqual(self.request("POST", "/api/users/liruiqi/reset-password", {"reset": True}, admin)[0], 400)
-        self.assertEqual(self.request("POST", "/api/password", {"old_password": "wrong-original", "new_password": "Synthetic-Own-New-456"}, admin)[0], 400)
-        self.assertEqual(self.request("GET", "/api/v1/items", headers=admin)[0], 200)
-        self.assertEqual(self.request("POST", "/api/password", {"old_password": self.password, "new_password": "Synthetic-Own-New-456"}, admin)[0], 200)
-        self.assertEqual(self.request("GET", "/api/v1/items", headers=admin)[0], 401)
+        status, body, _ = self.request("POST", "/api/users", {"username":"newstaff","display_name":"测试人员","role":"viewer"}, admin)
+        self.assertEqual(status, 201)
+        self.assertNotIn("initial_password", json.loads(body))
+        self.assertEqual(self.request("POST", "/api/users/newstaff/reset-password", {}, admin)[0], 404)
+        self.assertEqual(self.request("POST", "/api/password", {}, admin)[0], 404)
 
     def test_editor_can_complete_without_chat_result_with_manual_audit(self):
         editor = self.login("test_editor")

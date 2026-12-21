@@ -53,8 +53,11 @@ class Production:
               updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
             """)
             for table in ("production_orders", "production_pieces"):
-                if "source_ref" not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if "source_ref" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''")
+                if "updated_at" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
 
     def snapshot(self, *, include_search=False):
         with self.store.connect() as conn:
@@ -125,13 +128,22 @@ class Production:
         return {"id": piece_id}
 
     def update_order(self, order_id, data, actor):
+        data = dict(data or {})
+        has_expected = "expected_updated_at" in data
+        expected_updated_at = data.pop("expected_updated_at", None)
+        if has_expected and expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            raise ValueError("请求版本号格式无效")
         allowed = {"title", "order_no", "business_contact", "received_on", "source_ref"}
         if not data or set(data) - allowed:
             raise ValueError("生产单修改字段无效")
+        from app.store import ConflictError
         with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM production_orders WHERE id=?", (order_id,)).fetchone()
             if not row:
                 raise ValueError("生产单不存在")
+            if has_expected and (row["updated_at"] or "") != (expected_updated_at or ""):
+                raise ConflictError("该生产单已被其他人员更新，请刷新后再保存")
             values = dict(row)
             values.update(data)
             values["title"] = field(values["title"], "生产单名称")
@@ -144,30 +156,41 @@ class Production:
                         raise ValueError
                 except ValueError:
                     raise ValueError("收单日期格式无效") from None
+            timestamp = now()
             try:
-                conn.execute("UPDATE production_orders SET order_no=?,title=?,business_contact=?,received_on=?,source_ref=? WHERE id=?",
-                             (values["order_no"], values["title"], values["business_contact"], values["received_on"], values["source_ref"], order_id))
+                conn.execute("UPDATE production_orders SET order_no=?,title=?,business_contact=?,received_on=?,source_ref=?,updated_at=? WHERE id=?",
+                             (values["order_no"], values["title"], values["business_contact"], values["received_on"], values["source_ref"], timestamp, order_id))
             except sqlite3.IntegrityError:
                 raise ValueError("生产单号已存在") from None
             self._audit(conn, actor, "update_production_order", order_id, {key: [row[key], values[key]] for key in allowed if row[key] != values[key]})
         return {"ok": True}
 
     def update_piece(self, piece_id, data, actor):
+        data = dict(data or {})
+        has_expected = "expected_updated_at" in data
+        expected_updated_at = data.pop("expected_updated_at", None)
+        if has_expected and expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            raise ValueError("请求版本号格式无效")
         allowed = {"piece_label", "product_name", "source_ref"}
         if not data or set(data) - allowed:
             raise ValueError("单件修改字段无效")
+        from app.store import ConflictError
         with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM production_pieces WHERE id=?", (piece_id,)).fetchone()
             if not row:
                 raise ValueError("单件产品不存在")
+            if has_expected and (row["updated_at"] or "") != (expected_updated_at or ""):
+                raise ConflictError("该单件资料已被其他人员更新，请刷新后再保存")
             values = dict(row)
             values.update(data)
             values["piece_label"] = field(values["piece_label"], "单件编号", 80)
             values["product_name"] = field(values["product_name"], "产品名称")
             values["source_ref"] = field(values["source_ref"], "单件来源", 300, optional=True)
+            timestamp = now()
             try:
-                conn.execute("UPDATE production_pieces SET piece_label=?,product_name=?,source_ref=? WHERE id=?",
-                             (values["piece_label"], values["product_name"], values["source_ref"], piece_id))
+                conn.execute("UPDATE production_pieces SET piece_label=?,product_name=?,source_ref=?,updated_at=? WHERE id=?",
+                             (values["piece_label"], values["product_name"], values["source_ref"], timestamp, piece_id))
             except sqlite3.IntegrityError:
                 raise ValueError("该生产单内单件编号已存在") from None
             self._audit(conn, actor, "update_production_piece", piece_id, {key: [row[key], values[key]] for key in allowed if row[key] != values[key]})
@@ -179,16 +202,23 @@ class Production:
             raise ValueError("工序、状态或依据类型无效")
         note = field(data.get("note"), "进度说明", 2000, optional=True)
         source = field(data.get("source_ref"), "来源定位", 300, optional=True)
+        has_expected = "expected_updated_at" in data
+        expected_updated_at = data.get("expected_updated_at")
+        if has_expected and expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            raise ValueError("请求版本号格式无效")
         if state in {"合格", "返工", "暂缓", "不适用"} and not note:
             raise ValueError("合格、返工、暂缓或不适用需要具体依据说明")
         if basis == "业务口头放行" and (state != "合格" or not source):
             raise ValueError("业务口头放行仅用于合格，须填写对应消息来源")
+        from app.store import ConflictError
         with self.store.connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             require_piece_edit(conn, actor, piece_id, self.store.workspace)
-            previous = conn.execute("SELECT state FROM production_stages WHERE piece_id=? AND stage=?", (piece_id, stage)).fetchone()
+            previous = conn.execute("SELECT state, updated_at FROM production_stages WHERE piece_id=? AND stage=?", (piece_id, stage)).fetchone()
             if not previous:
                 raise ValueError("单件产品或工序不存在")
+            if has_expected and (previous["updated_at"] or "") != (expected_updated_at or ""):
+                raise ConflictError("该工序已被其他人员更新，请刷新后再保存")
             timestamp = now()
             conn.execute("UPDATE production_stages SET state=?,note=?,basis=?,source_ref=?,updated_at=?,updated_by=? WHERE piece_id=? AND stage=?",
                          (state, note, basis, source, timestamp, actor, piece_id, stage))
@@ -203,18 +233,25 @@ class Production:
             raise ValueError("交付状态无效")
         note = field(data.get("note"), "交付说明", 2000, optional=True)
         source = field(data.get("source_ref"), "交付来源", 300, optional=True)
+        has_expected = "expected_updated_at" in data
+        expected_updated_at = data.get("expected_updated_at")
+        if has_expected and expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            raise ValueError("请求版本号格式无效")
         if state in {"部分交付", "已交付", "暂缓"} and not note:
             raise ValueError("交付或暂缓须填写实际依据")
         if state in {"部分交付", "已交付"} and not source:
             raise ValueError("部分交付或已交付须填写出货记录或消息来源")
+        from app.store import ConflictError
         with self.store.connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             require_piece_edit(conn, actor, piece_id, self.store.workspace)
-            previous = conn.execute("SELECT delivery_state FROM production_pieces WHERE id=?", (piece_id,)).fetchone()
+            previous = conn.execute("SELECT delivery_state, updated_at FROM production_pieces WHERE id=?", (piece_id,)).fetchone()
             if not previous:
                 raise ValueError("单件产品不存在")
+            if has_expected and (previous["updated_at"] or "") != (expected_updated_at or ""):
+                raise ConflictError("该单件交付状态已被其他人员更新，请刷新后再保存")
             timestamp = now()
-            conn.execute("UPDATE production_pieces SET delivery_state=? WHERE id=?", (state, piece_id))
+            conn.execute("UPDATE production_pieces SET delivery_state=?,updated_at=? WHERE id=?", (state, timestamp, piece_id))
             conn.execute("INSERT INTO production_updates(piece_id,kind,subject,old_value,new_value,note,basis,source_ref,updated_at,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?)",
                          (piece_id, "交付", "交付状态", previous["delivery_state"], state, note, "人工核对", source, timestamp, actor))
             self._audit(conn, actor, "update_production_delivery", piece_id, {"state": state, "source_ref": source})

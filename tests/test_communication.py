@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from app.communication import FILENAME, MAX_BYTES, explicit_short_reply_context, load_communication_profile
 from app.jobs import analysis_input, verify_candidates
-from app.jobs import Jobs, run_job, write_json
+from app.jobs import Jobs, finalize_job, run_job, write_json
 
 
 OFFICE = {"names": ["测试人员甲"], "aliases": {"测试甲": "测试人员甲"}}
@@ -71,23 +71,23 @@ class CommunicationTests(unittest.TestCase):
         (jobs.path.parent / job_id).mkdir()
         transmitted = []
         def process(args, **kwargs):
-            if "--scope" in args:
-                scope = args[args.index("--scope") + 1]
-                folder = Path(args[args.index("--out") + 1])
-                sources = SOURCE_GROUPS if scope == "production" else {"dayang": "虚构售后1", "yunyi": "虚构售后2", "jinnai": "虚构售后3"}
-                period = synthetic_snapshot()["period"]
-                write_json(folder / "collection_manifest_V0.1.3.json", {"status": "exported", "sensitive_cache_cleanup": True,
-                           "start_inclusive": period["start"], "end_exclusive": period["end"],
-                           "export_results": [{"source_id": key, "group": name, "status": "verified_empty_range", "message_count": 0} for key, name in sources.items()]})
-            else:
-                prompt = kwargs["input"].decode("utf-8")
-                data = json.loads(prompt.split("\nDATA=", 1)[1])
-                transmitted.append(data["communication_profile"])
-                self.assertEqual(data["production"][0]["messages"], [])
-                write_json(Path(args[args.index("--output-last-message") + 1]), {"items": [], "after_sales_cases": [], "limitations": ["合成空范围"]})
+            scope = args[args.index("--scope") + 1]
+            folder = Path(args[args.index("--out") + 1])
+            sources = SOURCE_GROUPS if scope == "production" else {"dayang": "虚构售后1", "yunyi": "虚构售后2", "jinnai": "虚构售后3"}
+            period = synthetic_snapshot()["period"]
+            write_json(folder / "collection_manifest_V0.1.3.json", {"status": "exported", "sensitive_cache_cleanup": True,
+                       "start_inclusive": period["start"], "end_exclusive": period["end"],
+                       "export_results": [{"source_id": key, "group": name, "status": "verified_empty_range", "message_count": 0} for key, name in sources.items()]})
             return SimpleNamespace(returncode=0)
-        with patch("app.jobs.subprocess.run", side_effect=process), patch("app.jobs.codex_executable", return_value="synthetic"), patch("app.jobs.codex_options", return_value=[]):
-            self.assertEqual(run_job(self.root, job_id), 0)
+        with patch("app.jobs.subprocess.run", side_effect=process):
+            self.assertEqual(run_job(self.root, job_id, prepare_only=True), 0)
+        self.assertEqual(jobs.status()["state"], "awaiting_analysis")
+        context_data = json.loads((jobs.path.parent / job_id / "analysis_chunks" / "context.json").read_text("utf-8"))
+        transmitted.append(context_data["communication_profile"])
+        prod_chunk = json.loads((jobs.path.parent / job_id / "analysis_input.json").read_text("utf-8"))
+        self.assertEqual(prod_chunk["production"][0]["messages"], [])
+        write_json(jobs.path.parent / job_id / "analysis.json", {"items": [], "after_sales_cases": [], "limitations": ["合成空范围"]})
+        self.assertEqual(finalize_job(self.root, job_id), 0)
         self.assertEqual(transmitted, [profile()])
         receipt = json.loads((jobs.path.parent / job_id / "communication_profile_receipt.json").read_text("utf-8"))
         self.assertTrue(receipt["loaded"])

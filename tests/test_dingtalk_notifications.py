@@ -118,7 +118,8 @@ class NotificationTests(unittest.TestCase):
         self.snapshot['after_sales']['cases']=[base,dict(base,id='merged',status='待并案',include_in_total=False),dict(base,id='closed',status='完成验收')]
         messages=summaries(self.snapshot,ORIGIN,AT)
         self.assertIn('共 2 项：生产 1、售后 1',messages['group'])
-        self.assertIn('张英 1；银小芹 1',messages['group'])
+        self.assertIn('张英 1 项（生产 1、售后 0）',messages['group'])
+        self.assertIn('银小芹 1 项（生产 0、售后 1）',messages['group'])
         self.assertIn('期限已过',messages['leader']);self.assertIn('已登记协调要求',messages['leader'])
         self.assertNotIn('期限已过',messages['group'])
         self.assertIn('6个工厂工作日未处理',messages['leader'])

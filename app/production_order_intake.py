@@ -4,13 +4,19 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 import uuid
 import zipfile
 from xml.etree import ElementTree as ET
 
-from app.lantern_documents import NS, safe_zip, workbook_parts, column_index
+from app.attachment_references import (
+    find_formal_source, promote_document, reference_kind, register_reference, resolve_attachment, retire_attachment,
+)
+from app.attachment_store import archive_key, copy_archive_file, intern_exported_attachment, managed_path, remove_archive_entry, sha256_file
+from app.lantern_documents import NS, check_zip_xml_safety, column_index, safe_zip, workbook_parts
 from app.production import Production, STAGES
 from app.store import now
 
@@ -98,6 +104,7 @@ def _read_workbook(data):
     with safe_zip(data) as package:
         if any(name.lower().endswith("vbaproject.bin") for name in package.namelist()):
             raise ValueError("不接收包含宏的生产单")
+        check_zip_xml_safety(package)
         strings = []
         if "xl/sharedStrings.xml" in package.namelist():
             strings = ["".join(n.text or "" for n in item.findall(".//s:t", NS)) for item in ET.fromstring(package.read("xl/sharedStrings.xml"))]
@@ -261,28 +268,76 @@ class ProductionOrderIntake:
 
     def source_path(self, document_id):
         with self.store.connect() as conn:
-            row = conn.execute("SELECT storage_path FROM production_order_documents WHERE id=?", (document_id,)).fetchone()
+            row = conn.execute("SELECT storage_path,sha256 FROM production_order_documents WHERE id=?", (document_id,)).fetchone()
         if not row:
             raise ValueError("生产单原件不存在")
-        path = (self.store.private / row["storage_path"]).resolve()
-        if not path.is_relative_to(self.sources.resolve()) or not path.is_file():
+        digest = row["sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or Path(row["storage_path"]) != Path("production_order_sources") / (digest + ".xlsx"):
             raise ValueError("生产单原件不存在")
+        logical = managed_path(self.store.private.absolute(), self.sources.absolute() / (digest + ".xlsx"))
+        path = resolve_attachment(self.store.workspace, logical)
+        if sha256_file(path) != digest:
+            raise ValueError("生产单原件与建档时的 SHA-256 不符")
         return path
+
+    def _archive_source(self, source, digest):
+        saved = self.sources / (digest + ".xlsx")
+        project = self.store.workspace.absolute()
+        managed_path(project, saved.absolute())
+        previous = reference_kind(project, saved.absolute())
+        if previous == "formal":
+            try:
+                resolve_attachment(project, saved.absolute())
+                return saved
+            except FileNotFoundError:
+                # 原正式位置已失效，仍可从本次明确输入重新建立同版来源。
+                pass
+        if saved.exists() and sha256_file(saved) != digest:
+            raise ValueError("已留存的生产单与文件名 SHA-256 不符，请核查原件")
+        candidate = saved if saved.exists() else source
+        key = archive_key(candidate, digest)
+        formal = find_formal_source(project, candidate, digest, key)
+        if formal is not None:
+            register_reference(project, saved.absolute(), formal, "formal", digest)
+            retire_attachment(project, saved.absolute())
+            return saved
+        self.sources.mkdir(exist_ok=True)
+        if not saved.exists():
+            output = tempfile.NamedTemporaryFile(dir=self.sources, prefix=".order-", delete=False)
+            staged = Path(output.name)
+            try:
+                output.close()
+                copy_archive_file(source, staged)
+                archive = intern_exported_attachment(self.store.private, staged, expected_key=key)
+                # 同名并发导入只发布一份完整文件，旧存档在下面校验。
+                try:
+                    os.link(archive, saved)
+                except FileExistsError:
+                    pass
+            finally:
+                remove_archive_entry(staged)
+        if sha256_file(saved) != digest:
+            raise ValueError("已留存的生产单与文件名 SHA-256 不符，请核查原件")
+        archive = intern_exported_attachment(self.store.private, saved)
+        if archive.name.partition(".")[0] != digest:
+            raise ValueError("归档期间生产单内容发生变化，请重试")
+        if previous == "formal":
+            register_reference(project, saved.absolute(), saved.absolute(), "order", digest)
+        promote_document(project, saved.absolute(), saved.absolute(), "order", archive_key(saved, digest))
+        return saved
 
     def import_file(self, path, source_ref="", actor="自动建档", order_id=None, *, original_filename=None):
         path = Path(path)
-        if path.suffix.casefold() != ".xlsx" or not path.is_file() or not 0 < path.stat().st_size <= MAX_BYTES:
+        if path.suffix.casefold() != ".xlsx":
             raise ValueError("生产单须为100MB以内的XLSX文件")
-        data = path.read_bytes()
+        actual = resolve_attachment(self.store.workspace, path.absolute()) if path.absolute().is_relative_to(self.store.private.absolute()) else path
+        if not actual.is_file() or not 0 < actual.stat().st_size <= MAX_BYTES:
+            raise ValueError("生产单须为100MB以内的XLSX文件")
+        data = actual.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         filename = Path(original_filename or re.sub(r"^\d{10,16}_\d+_", "", path.name)).name
         record = parse_order(filename, data)
-        self.sources.mkdir(parents=True, exist_ok=True)
-        saved = self.sources / (sha + ".xlsx")
-        if not saved.exists():
-            temporary = saved.with_suffix(".tmp")
-            temporary.write_bytes(data)
-            temporary.replace(saved)
+        saved = self._archive_source(actual, sha)
         timestamp, document_id = now(), "PODOC-" + uuid.uuid4().hex
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -331,6 +386,19 @@ class ProductionOrderIntake:
                 order_id = existing["id"]
                 if number and existing["order_no"] and number.casefold() != existing["order_no"].casefold():
                     _check(record["checks"], "associated_order_number_conflict", "已关联生产单编号与本原单不同，主档编号和人工记录保留", "")
+                backfill = {}
+                if not (existing["business_contact"] or "").strip() and record["fields"]["business_contact"]:
+                    backfill["business_contact"] = record["fields"]["business_contact"][:80]
+                if not (existing["received_on"] or "").strip() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", record["fields"]["order_date"] or ""):
+                    backfill["received_on"] = record["fields"]["order_date"]
+                if not (existing["order_no"] or "").strip() and number:
+                    conflict = conn.execute("SELECT 1 FROM production_orders WHERE order_no=? AND id!=?", (number, order_id)).fetchone()
+                    if not conflict:
+                        backfill["order_no"] = number
+                if backfill:
+                    cols = ",".join(f"{k}=?" for k in backfill)
+                    conn.execute("UPDATE production_orders SET " + cols + " WHERE id=?", (*backfill.values(), order_id))
+                    _check(record["checks"], "backfilled_empty_order_fields", "已仅为空白主档字段补全：" + "、".join(backfill), "")
             count = conn.execute("SELECT count(*) FROM production_pieces WHERE order_id=?", (order_id,)).fetchone()[0]
             pieces_created = 0
             # 新版只追加原件版本；已有逐件档案不重建、不删除、不覆盖工序和交付。
@@ -401,9 +469,7 @@ class ProductionOrderIntake:
                 relative = Path(str(media.get("path") or ""))
                 if relative.is_absolute() or ".." in relative.parts or not relative.parts or relative.parts[:2] != ("media", "files"):
                     raise ValueError("附件路径超出该群显式导出文件范围")
-                attachment = (source.parent / relative).resolve()
-                if not attachment.is_relative_to(source.parent.resolve() / "media" / "files") or not attachment.is_file():
-                    raise ValueError("附件路径超出该群显式导出文件范围或原件缺失")
+                attachment = managed_path(source.parent / "media" / "files", source.parent / relative)
                 result = self.import_file(attachment, ref, actor, original_filename=filename)
                 summary["results"].append(result)
                 summary["duplicates"] += int(result["duplicate"])

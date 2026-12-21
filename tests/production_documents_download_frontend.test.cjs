@@ -204,14 +204,7 @@ test('服务端拒绝时保留中文原因，不把错误 JSON 保存成 Excel',
   assert.equal(h.urls.length, 0);
 });
 
-test('初始密码未修改时刷新账号状态并给出中文处理说明', async () => {
-  const h = harness(), pending = h.start();
-  h.requests[0].resolve(response('xlsx', null, { status: 403, error: { code: 'password_change_required' } }));
-  await pending;
-  assert.equal(h.loads.length, 1);
-  assert.match(h.elements.get('first-password-error').textContent, /请先修改初始密码.*下载/);
-  assert.equal(h.urls.length, 0);
-});
+
 
 test('网络断开显示中文重试提示，不暴露英文 fetch 错误', async () => {
   const h = harness(), pending = h.start();

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from app.stage_review import apply_resolutions, load_policy, prepare_resolutions
 from app.store import Store
-from app.jobs import Jobs, run_job, write_json
+from app.jobs import Jobs, finalize_job, run_job, write_json
 from app.office import office_policy
 from tests.test_store_server import synthetic_snapshot
 
@@ -92,7 +92,7 @@ class StageReviewTests(unittest.TestCase):
         self.assertEqual(result["closed"], [item["id"]])
         actual = self.store.snapshot()["items"][0]
         self.assertEqual(actual["status"], "已解决")
-        self.assertEqual(actual["completed_by_name"], "Codex自动复核")
+        self.assertEqual(actual["completed_by_name"], "AI自动复核")
         self.assertEqual(actual["closed_at"], item["last_seen"])
         with self.store.connect() as c:
             self.assertEqual(apply_resolutions(self.store, plans, POLICY, c)["already_closed"], [item["id"]])
@@ -159,26 +159,25 @@ class StageReviewTests(unittest.TestCase):
         write_json(jobs.path, {"id": job_id, "state": "queued", "started_at": "2026-10-15T20:00:00+08:00"})
         (jobs.path.parent / job_id).mkdir()
         def process(args, **kwargs):
-            if "--scope" in args:
-                scope = args[args.index("--scope") + 1];folder = Path(args[args.index("--out") + 1])
-                sources = SOURCE_GROUPS if scope == "production" else {"dayang": "虚构售后1", "yunyi": "虚构售后2", "jinnai": "虚构售后3"}
-                rows = []
-                for key, name in sources.items():
-                    row = {"source_id": key, "group": name, "status": "verified_empty_range", "message_count": 0}
-                    if key == "production_01":
-                        source = folder / "synthetic.json"
-                        write_json(source, {"messages": [{"source_db": "message\\message_1.db", "local_id": n, "type": "文本", "time": e["time"], "sender": e["sender"], "content": e["text"]} for n, e in enumerate(item["evidence"], 1)]})
-                        import hashlib
-                        row.update(status="exported", message_count=2, source_json=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
-                    rows.append(row)
-                write_json(folder / "collection_manifest_V0.1.3.json", {"status": "exported", "sensitive_cache_cleanup": True, "start_inclusive": snap["period"]["start"], "end_exclusive": snap["period"]["end"], "export_results": rows})
-            else:
-                payload = json.loads(kwargs["input"].decode().split("\nDATA=", 1)[1])
-                self.assertTrue(payload["stage_review_policy"]["enabled"])
-                write_json(Path(args[args.index("--output-last-message") + 1]), {"items": [item], "after_sales_cases": [], "limitations": ["合成测试"]})
+            scope = args[args.index("--scope") + 1];folder = Path(args[args.index("--out") + 1])
+            sources = SOURCE_GROUPS if scope == "production" else {"dayang": "虚构售后1", "yunyi": "虚构售后2", "jinnai": "虚构售后3"}
+            rows = []
+            for key, name in sources.items():
+                row = {"source_id": key, "group": name, "status": "verified_empty_range", "message_count": 0}
+                if key == "production_01":
+                    source = folder / "synthetic.json"
+                    write_json(source, {"messages": [{"source_db": "message\\message_1.db", "local_id": n, "type": "文本", "time": e["time"], "sender": e["sender"], "content": e["text"]} for n, e in enumerate(item["evidence"], 1)]})
+                    import hashlib
+                    row.update(status="exported", message_count=2, source_json=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+                rows.append(row)
+            write_json(folder / "collection_manifest_V0.1.3.json", {"status": "exported", "sensitive_cache_cleanup": True, "start_inclusive": snap["period"]["start"], "end_exclusive": snap["period"]["end"], "export_results": rows})
             return SimpleNamespace(returncode=0)
-        with patch("app.jobs.subprocess.run", side_effect=process), patch("app.jobs.codex_executable", return_value="synthetic"), patch("app.jobs.codex_options", return_value=[]):
-            self.assertEqual(run_job(self.root, job_id), 0)
+        with patch("app.jobs.subprocess.run", side_effect=process):
+            self.assertEqual(run_job(self.root, job_id, prepare_only=True), 0)
+        payload = json.loads((jobs.path.parent / job_id / "analysis_chunks" / "context.json").read_text("utf-8"))
+        self.assertTrue(payload["stage_review_policy"]["enabled"])
+        write_json(jobs.path.parent / job_id / "analysis.json", {"items": [item], "after_sales_cases": [], "limitations": ["合成测试"]})
+        self.assertEqual(finalize_job(self.root, job_id), 0)
         self.assertEqual(jobs.status()["state"], "completed")
         self.assertEqual(jobs.status()["stage_closed"], 1)
         self.assertEqual(self.store.snapshot()["items"][0]["status"], "已解决")

@@ -1,7 +1,8 @@
 """生产 PDF 的显式打印队列；提交给 Windows 不等于已经出纸。"""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack
+import errno
 import hashlib
 import json
 import os
@@ -69,16 +70,19 @@ def _inside(root, relative):
 
 
 class ProductionPrinting:
-    def __init__(self, store, documents, *, runner=None):
+    def __init__(self, store, documents, *, runner=None, status_provider=None):
         self.store, self.documents = store, documents
         self.root = Path(store.workspace).resolve()
         self.base = _inside(self.root, "private/production_print_jobs")
         self.config_path = _inside(self.root, "private/production_printing.json")
         self._runner = runner
+        # 由桌面进程提供状态时，本实例只负责网页授权、准备副本和入队。
+        self._status_provider = status_provider
         self._guard = threading.RLock()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._ready = threading.Event()
+        self._owns_queue = threading.Event()
         self._thread = None
         self._process = None
         self._office_process = None
@@ -125,6 +129,8 @@ class ProductionPrinting:
         return data
 
     def status(self):
+        if self._status_provider is not None:
+            return self._status_provider()
         result = {"enabled": False, "printer_name": PRINTER_NAME, "available": False,
                   "reason": "尚未启用办公室打印。", "copies_max": 5, "total_sheets_max": MAX_SHEETS,
                   "notice": SUBMITTED_MESSAGE}
@@ -305,11 +311,13 @@ class ProductionPrinting:
         for row in terminal:
             self._clean_payload(json.loads(row[0]))
 
-    @contextmanager
     def _worker_lock(self):
         from app.jobs import file_lock
-        with file_lock(_inside(self.base, "worker.lock")):
-            yield
+        return file_lock(_inside(self.base, "worker.lock"))
+
+    @property
+    def worker_active(self):
+        return self._owns_queue.is_set()
 
     def _take(self):
         with self.store.connect() as conn:
@@ -426,8 +434,25 @@ class ProductionPrinting:
 
     def _loop(self):
         try:
-            with self._worker_lock():
+            with ExitStack() as ownership:
+                while not self._stop.is_set():
+                    try:
+                        ownership.enter_context(self._worker_lock())
+                        break
+                    except ValueError as exc:
+                        # file_lock 保留了操作系统错误，只有锁竞争需要等待。
+                        cause = exc.__cause__
+                        if not isinstance(cause, OSError) or cause.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        self._ready.set()
+                        self._stop.wait(1)
+                else:
+                    return
+                if self._stop.is_set():
+                    return
                 self._recover()
+                self._owns_queue.set()
+                ownership.callback(self._owns_queue.clear)
                 self._ready.set()
                 while not self._stop.is_set():
                     job = self._take()
@@ -436,10 +461,12 @@ class ProductionPrinting:
                     else:
                         self._wake.wait(1)
                         self._wake.clear()
-        except (ValueError, OSError):
+        finally:
             self._ready.set()
 
     def start(self):
+        if self._status_provider is not None:
+            return
         with self._guard:
             if self._thread and self._thread.is_alive():
                 return

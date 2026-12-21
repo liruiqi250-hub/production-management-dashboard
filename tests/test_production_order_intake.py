@@ -1,7 +1,9 @@
 """固定群生产单建档；仅合成XLSX和临时数据库。"""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ from xml.etree import ElementTree as ET
 import zipfile
 
 from app.production_order_intake import ProductionOrderIntake, parse_order
+from app.attachment_references import register_reference, resolve_attachment
 from app.production import Production
 from app.store import Store
 
@@ -85,6 +88,90 @@ class OrderIntakeTests(unittest.TestCase):
         self.assertTrue(second["duplicate"])
         self.assertEqual(second["pieces_created"], 0)
         self.assertEqual(len(self.intake.details(first["order_id"])["documents"]), 1)
+
+    def formal_file(self, payload):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        formal = Path(directory.name) / "定稿生产单.xlsx"
+        formal.write_bytes(payload)
+        (self.store.private / "attachment_reference_roots.json").write_text(
+            json.dumps({"formal_roots": [str(formal.parent)]}), encoding="utf-8")
+        return formal
+
+    def test_missing_logical_attachment_imports_from_verified_formal_file(self):
+        manifest = self.manifest(valid_file=False)
+        group = Path(manifest["export_results"][0]["source_json"]).parent
+        logical = group / "media/files/测试生产单.xlsx"
+        formal = self.formal_file(self.file.read_bytes())
+        digest = hashlib.sha256(formal.read_bytes()).hexdigest()
+        register_reference(self.root, logical, formal, "formal", digest)
+        result = self.intake.ingest_manifest(manifest)
+        self.assertEqual(result["errors"], [])
+        document_id = result["results"][0]["document_id"]
+        self.assertEqual(self.intake.source_path(document_id), formal)
+        saved = self.intake.sources / (digest + ".xlsx")
+        self.assertFalse(saved.exists())
+        self.assertFalse(logical.exists())
+        self.assertFalse((self.store.private / "attachment_store").exists())
+        self.assertEqual(self.intake.ingest_manifest(manifest)["duplicates"], 1)
+        formal.write_bytes(b"a newer version")
+        with self.assertRaises(FileNotFoundError):
+            self.intake.source_path(document_id)
+        self.assertEqual(self.intake.ingest_manifest(manifest)["imported"], 0)
+
+    def test_matching_formal_file_promotes_existing_source_and_task_reference(self):
+        data = self.file.read_bytes()
+        first = self.intake.import_file(self.file)
+        saved = self.intake.source_path(first["document_id"])
+        digest = hashlib.sha256(data).hexdigest()
+        logical = self.store.private / "jobs/old/media/files/测试生产单.xlsx"
+        register_reference(self.root, logical, saved, "order", digest)
+        formal = self.formal_file(data)
+        self.assertTrue(self.intake.import_file(self.file)["duplicate"])
+        self.assertFalse(saved.exists())
+        self.assertEqual(resolve_attachment(self.root, logical), formal)
+        self.assertEqual(self.intake.source_path(first["document_id"]), formal)
+
+    def test_concurrent_imports_reuse_one_archive_and_leave_input_independent(self):
+        data = self.file.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            results = list(workers.map(self.intake.import_file, [self.file] * 4))
+        self.assertEqual(len({row["document_id"] for row in results}), 1)
+        saved = self.intake.source_path(results[0]["document_id"])
+        archive = self.store.private / "attachment_store" / "sha256" / digest[:2] / digest
+        self.assertTrue(saved.samefile(archive))
+        self.assertFalse(self.file.samefile(archive))
+        self.file.write_bytes(b"external source changed")
+        self.assertEqual(saved.read_bytes(), data)
+        self.assertEqual(list(self.intake.sources.iterdir()), [saved])
+
+    def test_legacy_wrong_content_is_preserved_without_registering_order(self):
+        digest = hashlib.sha256(self.file.read_bytes()).hexdigest()
+        self.intake.sources.mkdir()
+        saved = self.intake.sources / (digest + ".xlsx")
+        saved.write_bytes(b"pre-existing different contents")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.intake.import_file(self.file)
+        self.assertEqual(saved.read_bytes(), b"pre-existing different contents")
+        self.assertEqual(Production(self.store).snapshot()["orders"], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 命名数据流")
+    def test_legacy_source_preserves_wps_metadata_and_reuses_stream_variant(self):
+        data = self.file.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        self.intake.sources.mkdir()
+        saved = self.intake.sources / (digest + ".xlsx")
+        saved.write_bytes(data)
+        wps = Path(str(saved) + ":WPSSyncID")
+        wps.write_bytes(b"synthetic-wps-id")
+        first = self.intake.import_file(self.file)
+        again = self.intake.import_file(self.file)
+        self.assertEqual(first["document_id"], again["document_id"])
+        self.assertEqual(wps.read_bytes(), b"synthetic-wps-id")
+        bucket = self.store.private / "attachment_store" / "sha256" / digest[:2]
+        variant, = bucket.glob(digest + ".*")
+        self.assertTrue(saved.samefile(variant))
 
     def test_revision_preserves_manual_progress_and_does_not_duplicate(self):
         first = self.intake.import_file(self.file)

@@ -154,10 +154,10 @@ def apply_resolutions(store, plans, policy, connection):
             if remaining_override.get("status", remaining_base.get("status")) == "已解决":
                 raise ValueError("后续工作引用了既有已完成事项，须单列真实未结工作")
         over.update(status="已解决", closed_at=plan["source_time"], closure_scope=plan["scope"],
-                    review_state="Codex按持续授权复核：阶段完成", completion_source="context_review",
-                    completed_by="codex", completed_by_name="Codex自动复核", context_review={**plan, "reviewed_at": stamp, "authorized_by": policy["authorized_by"]})
+                    review_state="AI按持续授权复核：阶段完成", completion_source="context_review",
+                    completed_by="ai_review", completed_by_name="AI自动复核", context_review={**plan, "reviewed_at": stamp, "authorized_by": policy["authorized_by"]})
         connection.execute("UPDATE items SET override_json=? WHERE id=?", (json.dumps(over, ensure_ascii=False), plan["item_id"]))
         connection.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
-                           (stamp, "system:context-review", "context_stage_completed", plan["item_id"], json.dumps({"executor": "Codex", "policy": policy, **plan}, ensure_ascii=False)))
+                           (stamp, "system:context-review", "context_stage_completed", plan["item_id"], json.dumps({"executor": "AI", "policy": policy, **plan}, ensure_ascii=False)))
         result["closed"].append(plan["item_id"])
     return result

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from urllib.parse import unquote
 
 from app import __version__
+from tests.dingtalk_fixture import member_session
 from app.server import COOKIE, DashboardServer
 from app.store import Store
 from test_store_server import synthetic_snapshot
@@ -23,9 +24,8 @@ class ReportDownloadTests(unittest.TestCase):
         created = store.create_user("download_viewer", "虚构下载测试人员", "viewer")
         password = "Synthetic-Download-123"
         store.change_password("download_viewer", created["initial_password"], password)
-        session = store.login("download_viewer", password)
-        self.headers = {"Cookie": COOKIE + "=" + session["token"]}
         self.server = DashboardServer(("127.0.0.1", 0), store, "192.168.10.237")
+        self.headers = {"Cookie": COOKIE + "=" + member_session(self.server, "download_viewer")["token"]}
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()

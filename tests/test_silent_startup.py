@@ -57,6 +57,16 @@ class SilentStartupTests(unittest.TestCase):
                     run.assert_not_called()
                 self.assertIn("现有服务未改动", (self.root / "private/startup_last_error.log").read_text("utf-8"))
 
+    def test_boot_check_requires_delegated_desktop_mode(self):
+        signature = hashlib.sha256(str(self.root).lower().encode()).hexdigest()
+        for mode, expected in ((False, 2), (True, 0)):
+            with self.subTest(mode=mode):
+                port = self.serve({"status": "ready", "version": "1.2.3", "workspace_id": signature,
+                                   "desktop_worker": mode})
+                with patch("scripts.ensure_dashboard_running.subprocess.run") as run:
+                    self.assertEqual(ensure_running(self.root, port, desktop_worker=True), expected)
+                    run.assert_not_called()
+
     def test_unreachable_service_uses_no_console_with_no_browser(self):
         from urllib.error import URLError
         with patch("urllib.request.OpenerDirector.open", side_effect=URLError("offline")), \

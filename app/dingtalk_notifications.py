@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from app.store import Store, TZ, now
+from app.report_presentation import display_text, first_sentences, markdown_text
 
 
 class Rejected(ValueError):
@@ -20,7 +21,7 @@ class Rejected(ValueError):
 
 
 def compact(value, limit=90):
-    value = re.sub(r'https?://\S+', '（链接见看板）', str(value or ''))
+    value = re.sub(r'https?://\S+', '（链接见看板）', display_text(value))
     value = re.sub(r'[\r\n\t]+', ' ', value)
     return re.sub(r'\s+', ' ', value).strip()[:limit]
 
@@ -94,29 +95,71 @@ def summaries(snapshot, origin, at):
             leaders.append((item, reasons, compact(brief)))
     leaders.sort(key=lambda row: (-len(row[1]), row[0].get('first_seen', ''), row[0]['id']))
     scope_note = '仅统计看板已登记事项；阶段推进不等于整单完工。'
-    line = ('今日新增生产事项 ' + str(report['counts']['new']) + '，确认解决 ' + str(report['counts']['closed'])
-            + '，阶段认可 ' + str(report['counts']['stage_confirmed']) + '。')
+    line = ('今日新增生产事项 ' + str(report['counts']['new']) + '，更新 ' + str(report['counts']['updated'])
+            + '，确认解决 ' + str(report['counts']['closed']) + '，阶段认可 ' + str(report['counts']['stage_confirmed']) + '。')
     counts = f'待处理共 {len(pending)} 项：生产 {len(production)}、售后 {len(after)}；重点关注 {len(leaders)} 项。'
-    group = [f'生产与售后日报 · {day}', '截至 ' + at.strftime('%H:%M') + '，今日整理已更新。', line, counts,
-             '各跟进人：' + '；'.join(f'{name} {number}' for name, number in workloads.items()) + f'；待分派 {unassigned}。']
-    for item, reasons, brief in leaders[:3]:
-        group.append(f'• {item["scope"]}｜{compact(item.get("title") or item.get("observed"), 38)}｜{compact(item.get("owner") or "待分派", 12)}：{brief[:60]}')
-    if len(leaders) > 3:
-        group.append(f'另 {len(leaders)-3} 项重点关注见看板。')
-    leader = [f'曾悦 · 生产管理重点专报 · {day}', '截至 ' + at.strftime('%H:%M') + '，今日整理已更新。', line, counts]
-    for item, reasons, brief in leaders[:8]:
-        leader.extend([f'• {item["scope"]}｜{compact(item.get("title") or item.get("observed"), 48)}',
-                       f'跟进：{compact(item.get("owner") or "待分派", 16)}；' + '；'.join(reasons), '下一步/当前情况：' + (brief or '待补充处理安排')])
-    if not leaders:
-        leader.append('当前没有已登记的逾期、三天未处理或明确协调事项。')
-    elif len(leaders) > 8:
-        leader.append(f'另 {len(leaders)-8} 项见看板重点清单。')
-    for lines in (group, leader):
-        lines.extend([scope_note, '三天计时沿用工厂规则：周末计入，仅扣已核验放假日。', '打开看板：' + origin + '/'])
-    operator = list(group)
-    operator[0] = f'李睿琪 · 生产与售后日报 · {day}'
-    return {'group': '\n'.join(group), 'leader': '\n'.join(leader),
-            'operator-daily': '\n'.join(operator)}
+    cutoff = display_text((snapshot.get('period') or {}).get('cutoff') or snapshot.get('generated_at'))
+    timestamp = '统计时间：' + at.strftime('%Y-%m-%d %H:%M')
+    if cutoff:
+        timestamp += '  \n资料截止：' + cutoff[:19].replace('T', ' ')
+    workload_lines = []
+    for name, number in workloads.items():
+        prod_count = sum(i.get('owner') == name for i in production)
+        sales_count = sum(i.get('owner') == name for i in after)
+        workload_lines.append(f'{markdown_text(name)} {number} 项（生产 {prod_count}、售后 {sales_count}）')
+    workload_lines.append(f'待分派 {unassigned} 项')
+    workload = '#### 人员待办\n' + '  \n'.join(workload_lines)
+    progress = [dict(i, scope='生产') for i in report['sections']['progress']]
+    # 人工分派会更新last_seen；正文优先展示真实来源/处理反馈较新的事项。
+    progress.sort(key=lambda i: (max(i.get('source_last_seen') or i.get('last_seen') or '',
+                                      i.get('progress_at') or ''), i['id']), reverse=True)
+
+    def point(item, reasons=None):
+        title = item.get('title') or item.get('product') or item.get('observed') or '待核事项'
+        heading = item.get('scope', '生产')
+        if item.get('company'):
+            heading += ' · ' + item['company']
+        heading += '｜' + first_sentences(title, 70)
+        owner = display_text(item.get('owner')) or '待分派'
+        fact = first_sentences(item.get('summary') or item.get('observed') or item.get('list_summary'), 165, '当前进展待补充')
+        next_action = display_text(item.get('next_step') or item.get('next_action'))
+        # 人名已在独立字段显示，去掉下一步开头重复的同一跟进人。
+        for _ in range(2):
+            next_action = re.sub(r'^' + re.escape(owner) + r'(?:[：:\s]+|(?=协调|跟进|核对|反馈|补充|确认|联系|回传|取得|复核|安排))', '', next_action)
+        next_action = first_sentences(next_action, 120, '待补充明确处理安排')
+        fields = ['**' + markdown_text(heading) + '**',
+                  '跟进：' + markdown_text(owner) + ' · 状态：' + markdown_text(item.get('status') or '待核')]
+        if item.get('period'):
+            fields.append('资料月份：' + markdown_text(item['period']) + '（当前结果需核实）')
+        fields.extend(['当前：' + markdown_text(fact), '下一步：' + markdown_text(next_action)])
+        if reasons:
+            fields.append('关注原因：' + markdown_text('；'.join(reasons)))
+        return '  \n'.join(fields)
+
+    def message(title, detail_limit, with_reasons=False):
+        blocks = [timestamp, line + '  \n' + counts, workload]
+        today = progress[:3]
+        shown = {('生产', i['id']) for i in today}
+        blocks.append('#### 今日登记变化与进展')
+        reason_index = {(i['scope'], i['id']): reasons for i, reasons, _ in leaders}
+        blocks.extend(point(i, reason_index.get(('生产', i['id'])) if with_reasons else None) for i in today)
+        if not today:
+            blocks.append('本期没有登记到生产事项变化，历史未结继续跟进。')
+        if len(progress) > len(today):
+            blocks.append(f'今日另 {len(progress)-len(today)} 项变化，详见详细日报。')
+        focus = [(i, reasons) for i, reasons, _ in leaders if (i['scope'], i['id']) not in shown]
+        blocks.append('#### 重点待跟进')
+        blocks.extend(point(i, reasons if with_reasons else None) for i, reasons in focus[:detail_limit])
+        if not focus:
+            blocks.append('当前没有其他已登记的优先待办。')
+        if len(focus) > detail_limit:
+            blocks.append(f'另 {len(focus)-detail_limit} 项重点待办，完整明细见详细日报与看板。')
+        blocks.extend([scope_note, '打开看板：' + origin + '/'])
+        return title + '\n' + '\n\n'.join(blocks)
+
+    return {'group': message(f'生产与售后日报 · {day}', 4),
+            'leader': message(f'曾悦 · 生产管理重点专报 · {day}', 6, True),
+            'operator-daily': message(f'李睿琪 · 生产与售后日报 · {day}', 4)}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -212,12 +255,13 @@ class Notifications:
             return None
         from app.notification_transport import independent_config
         from app.remote_access import RemoteGateway
-        independent = independent_config(self.store, value, RemoteGateway(self.store).origin)
+        gateway = RemoteGateway(self.store)
+        entry_origin = gateway.notification_origin
+        independent = independent_config(self.store, value, entry_origin)
         if independent is not None:
             return independent
         from app.dingtalk_login import DingTalkLogin
-        from app.remote_access import RemoteGateway
-        ding, gateway = DingTalkLogin(self.store), RemoteGateway(self.store)
+        ding = DingTalkLogin(self.store)
         group, leader = value['group'], dict(value['leader'])
         if not leader.get('user_id'):
             route_path = path.parent / 'zengyue_notification_route.json'
@@ -226,7 +270,7 @@ class Notifications:
                 if route.get('username') == 'zengyue' and route.get('corp_id') == (ding.config or {}).get('corp_id'):
                     leader.update(user_id=route.get('user_id'), subject_hash=route.get('subject_hash'), verified=True)
         value['leader'] = leader
-        if (not ding.enabled or not gateway.origin or value.get('robot_code') != ding.config['client_id']
+        if (not ding.enabled or not entry_origin or value.get('robot_code') != ding.config['client_id']
                 or group.get('name') != '办公群' or group.get('verified') is not True
                 or leader.get('username') != 'zengyue' or leader.get('verified') is not True):
             raise ValueError('推送接收范围尚未核验')
@@ -239,7 +283,7 @@ class Notifications:
             user = c.execute('SELECT active FROM users WHERE username=?', ('zengyue',)).fetchone()
         if not row or not user or not user['active'] or row['subject_hash'] != leader.get('subject_hash'):
             raise ValueError('曾悦现有绑定或账号状态已改变，需重新核验收件人')
-        return value, ding.config, gateway.origin
+        return value, ding.config, entry_origin
 
     def status(self, day=None):
         with self.connect() as c:
@@ -247,7 +291,7 @@ class Notifications:
                              ('WHERE day=? ' if day else '') + 'ORDER BY updated_at DESC LIMIT 30', (day,) if day else ()).fetchall()
         return [dict(r) for r in rows]
 
-    def deliver(self, snapshot, job_id, *, at=None, retry_failed=False, test=False):
+    def deliver(self, snapshot, job_id, *, at=None, retry_failed=False, test=False, revision=None):
         at = at or datetime.now(TZ)
         cfg = self.config()
         if cfg is None:
@@ -264,6 +308,15 @@ class Notifications:
                 messages = {k: '【延迟更新】\n' + v for k, v in messages.items()}
         else:
             messages = {k: '【推送连通测试】生产管理看板\n此消息仅验证固定接收通道，不是今日生产日报。\n打开看板：' + origin + '/' for k in ('group', 'leader', 'operator-daily')}
+        rev = None
+        if revision is not None:
+            if test or retry_failed:
+                raise ValueError('revision 不能与 test 或 retry_failed 同时使用')
+            rev = str(revision).strip()
+            allowed_rev = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-')
+            if not rev or len(rev) > 40 or any(ch not in allowed_rev for ch in rev):
+                raise ValueError('revision 只允许 1-40 位字母、数字、点、下划线或连字符')
+        scope = 'test' if test else (f'daily:{rev}' if rev is not None else 'daily')
         messages = {key: text for key, text in messages.items() if key in value.get('channels', ['group', 'leader'])}
         card_texts = dict(messages)
         if not test and value.get('presentation') == 'card' and value.get('cards_approved') is True:
@@ -277,7 +330,7 @@ class Notifications:
                 target = value['leader']['user_id']
             else:
                 target = value['operator_daily']['user_id']
-            key = hashlib.sha256(f'{day}|{channel}|{target}|{"test" if test else "daily"}'.encode()).hexdigest()
+            key = hashlib.sha256(f'{day}|{channel}|{target}|{scope}'.encode()).hexdigest()
             if (not test and value.get('images_approved') is True and body.startswith('{"notification_card":')):
                 with self.connect() as c:
                     existing=c.execute('SELECT state FROM outbox WHERE id=?',(key,)).fetchone()
@@ -333,7 +386,10 @@ def main():
     parser.add_argument('--test', action='store_true', help='向已核验固定接收者发送一次无业务数据连通测试')
     parser.add_argument('--preview', action='store_true')
     parser.add_argument('--retry-failed', action='store_true', help='仅重试明确拒绝，不重试结果不明的消息')
+    parser.add_argument('--resend', metavar='REVISION', help='按修订标识重新发送今天已完成整理的日报（如 v0.3.57）')
     args = parser.parse_args()
+    if args.resend is not None and (args.test or args.preview or args.retry_failed):
+        parser.error('--resend 不能与 --test、--preview 或 --retry-failed 同时使用')
     store = Store(Path(__file__).resolve().parents[1])
     service = Notifications(store)
     if args.preview:
@@ -347,14 +403,14 @@ def main():
         print('预览已保存在本机private/notifications/preview.json，尚未发送')
     elif args.test:
         print(json.dumps(service.deliver({}, 'connectivity-test', test=True, retry_failed=args.retry_failed), ensure_ascii=False))
-    elif args.retry_failed:
+    elif args.retry_failed or args.resend is not None:
         from app.jobs import Jobs
         state = Jobs(store.workspace).status()
         if state.get('state') != 'completed' or day_of(state.get('finished_at')) != datetime.now(TZ).date().isoformat():
-            raise ValueError('只可重试今天已完成整理的日报')
+            raise ValueError('只可补发今天已完成整理的日报' if args.resend is not None else '只可重试今天已完成整理的日报')
         from app.after_sales import AfterSales
         snapshot = store.snapshot(); snapshot['after_sales'] = AfterSales(store).snapshot()
-        print(json.dumps(service.deliver(snapshot, state['id'], retry_failed=True), ensure_ascii=False))
+        print(json.dumps(service.deliver(snapshot, state['id'], retry_failed=bool(args.retry_failed), revision=args.resend), ensure_ascii=False))
     else:
         print(json.dumps({'channels': service.status()}, ensure_ascii=False))
 

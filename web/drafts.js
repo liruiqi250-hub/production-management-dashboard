@@ -116,6 +116,7 @@
    entries.set(key,{baseline,changes,updatedAt:time()});persist();return read(key,baseline);
   }
   return Object.freeze({setUser,capture,read,clear,clearAll,retain,ack,
+   hasKey(key){if(prune())persist();return entries.has(key);},
    hasDrafts(){if(prune())persist();return entries.size>0;},
    get persistent(){return persistent;},
   });

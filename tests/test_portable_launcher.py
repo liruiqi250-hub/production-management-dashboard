@@ -106,6 +106,21 @@ class PortableLauncherTests(unittest.TestCase):
                     stopped = subprocess.run([POWERSHELL, "-NoProfile", "-Command", script], capture_output=True, timeout=10)
                     self.assertEqual(stopped.returncode, 0, "隔离测试服务身份核验失败，未停止其他进程")
 
+    def test_registered_web_never_falls_back_to_desktop_server(self):
+        from uuid import uuid4
+        with tempfile.TemporaryDirectory(prefix="managed web ") as folder:
+            root = Path(folder).resolve()
+            self.copy_app(root)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            (root / "private").mkdir()
+            marker = root / "private" / f"startup_web_{port}.json"
+            marker.write_text(json.dumps({"web_task": f"missing-test-{uuid4()}"}), encoding="utf-8")
+            result = self.run_script(root, "-Port", str(port), "-LanAddress", "127.0.0.1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "private" / f"server_port_{port}.pid").exists())
+
     def test_unrelated_listener_does_not_replace_pid_file(self):
         class FakeHealth(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

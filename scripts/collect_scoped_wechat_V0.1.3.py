@@ -1,4 +1,4 @@
-"""本轮已授权生产群的只读日期范围采集辅助工具 V0.1.3。"""
+"""本轮已授权生产群的只读日期范围采集；沿用 V0.1.3 清单和命令入口。"""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,7 @@ import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "0.1.3"
+VERSION = "0.1.5"
 WORKSPACE = Path(__file__).resolve().parents[1]
 RUNTIME = Path(os.environ["DINO_WECHAT_RUNTIME"]) if os.environ.get("DINO_WECHAT_RUNTIME") else WORKSPACE / "vendor" / "wechat"
 SOURCE = RUNTIME / "source" / "wechat-chat-export-1.3.4"
@@ -35,6 +35,25 @@ def digest(value):
 def save(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@contextlib.contextmanager
+def group_export_directory(group_out, chat_folder, collect_media):
+    # 导出器可能原地改写同名图片、声音或视频。仅允许它写入本次新建的目录。
+    group_out.mkdir()
+    try:
+        yield
+    finally:
+        if collect_media:
+            from app.attachment_references import consolidate_attachment, rewrite_export_links
+            from app.video_sources import is_process_video
+            media = group_out / chat_folder / "media"
+            for path in media.rglob("*"):
+                if path.is_file():
+                    if is_process_video(path) and path.parent in {media / "files", media / "videos"}:
+                        raise RuntimeError("采集视频未取得经过核验的微信原件引用")
+                    consolidate_attachment(WORKSPACE, path)
+            rewrite_export_links(WORKSPACE, group_out / chat_folder)
 
 
 def collection_period(start_text, end_text, now):
@@ -158,9 +177,9 @@ def main():
     parser.add_argument("--transcribe-voices", action="store_true")
     parser.add_argument("--scope", choices=["production", "after_sales", "lantern"], default="production")
     args = parser.parse_args()
+    sys.path.insert(0, str(WORKSPACE))
     selected_groups = GROUPS if args.scope == "production" else ["大洋安装售后群", "云艺安装售后群", "金耐安装售后群"]
     if args.scope == "lantern":
-        sys.path.insert(0, str(WORKSPACE))
         from app.lantern_sources import load_sources
         selected_groups = load_sources(WORKSPACE)["wechat_groups"]
         if not selected_groups:
@@ -200,6 +219,9 @@ def main():
                 "start_inclusive": start.isoformat(), "end_exclusive": end.isoformat(),
                 "account_sha256": digest(account["account"]), "sources": [],
                 "queried_group_messages": False, "status": "running"}
+    # 手动和定时采集即使同时指定同一输出，也只有一个进程可写本次记录。
+    with (out / "collection_manifest_V0.1.3.json").open("x", encoding="utf-8") as first_manifest:
+        json.dump(manifest, first_manifest, ensure_ascii=False, indent=2)
     workdir = core._create_sensitive_workdir()
     sink = io.StringIO()
     db = None
@@ -256,13 +278,18 @@ def main():
                     progress("开始：" + src["group"])
                     group_out = out / src["source_id"]
                     try:
-                        result = core._export_chat_impl(
-                            src["group"], out_root=group_out, db_dir=str(root), workdir=str(workdir),
-                            progress=progress, export_images=args.media, export_files=args.media,
-                            export_voices=args.media, export_videos=args.media,
-                            transcribe_voices=args.transcribe_voices,
-                        )
-                        json_path = group_out / core.safe_folder_name(target.get("remark") or target.get("nick_name") or src["group"]) / "chat_full_parsed.json"
+                        chat_folder = core.safe_folder_name(expected_display)
+                        from app.video_sources import reference_video_exports
+                        video_files = (reference_video_exports(core, WORKSPACE, group_out / chat_folder / "media", selected)
+                                       if args.media else contextlib.nullcontext())
+                        with group_export_directory(group_out, chat_folder, args.media or args.transcribe_voices), video_files:
+                            core._export_chat_impl(
+                                src["group"], out_root=group_out, db_dir=str(root), workdir=str(workdir),
+                                progress=progress, export_images=args.media, export_files=args.media,
+                                export_voices=args.media, export_videos=args.media,
+                                transcribe_voices=args.transcribe_voices,
+                            )
+                        json_path = group_out / chat_folder / "chat_full_parsed.json"
                         data = json.loads(json_path.read_text(encoding="utf-8-sig"))
                         if data["chat_name"] != expected_display or data["message_count"] != stats["selected_count"]:
                             raise ValueError("导出群名或数量核对不符")

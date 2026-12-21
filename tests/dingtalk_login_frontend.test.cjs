@@ -11,7 +11,7 @@ const appSource = fs.readFileSync(path.join(__dirname, '..', 'web', 'app.js'), '
 const handlerStart = appSource.indexOf('function startDingTalk(');
 const handlerEnd = appSource.indexOf("$('dingtalk-login').addEventListener", handlerStart);
 assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, '必须找到实际钉钉登录处理函数及按钮绑定');
-const handlerSource = appSource.slice(handlerStart, handlerEnd);
+const handlerSource = appSource.slice(appSource.indexOf('const dashboardLinks='), appSource.indexOf('const reportLinkKey=')) + appSource.slice(handlerStart, handlerEnd);
 
 function invokeHandler(info, origin = 'https://production-dashboard.liruiqi250.workers.dev') {
   const navigations = [];
@@ -24,7 +24,8 @@ function invokeHandler(info, origin = 'https://production-dashboard.liruiqi250.w
   const context = {
     dingtalkInfo: info,
     URL,
-    location: { origin, href: origin + '/', assign: target => navigations.push(target) },
+    location: { origin, pathname: '/', href: origin + '/', assign: target => navigations.push(target) },
+    sessionStorage: { removeItem() {} },
     $: element,
     showError: message => messages.push(String(message)),
   };

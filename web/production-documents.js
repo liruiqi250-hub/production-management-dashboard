@@ -11,7 +11,7 @@ async function downloadProductionDocument(metadata,format,feedback){
   const response=await fetch('/api/production/document-files/'+encodeURIComponent(metadata.id)+'?format='+format,{credentials:'same-origin',signal:controller.signal});
   if(!current())return;
   if(response.status===401){showLogin();$('login-error').textContent='登录已过期，请重新登录后下载生产资料。';return;}
-  if(!response.ok){const result=await response.json().catch(()=>({}));if(!current())return;if(response.status===410){metadata.status='cleaned';throw new Error('临时资料已清理，请重新生成后下载。');}if(result.code==='password_change_required'){await load();if(current())$('first-password-error').textContent='请先修改初始密码，再下载生产资料。';return;}throw new Error(result.error||'文件下载失败，请稍后重试。');}
+  if(!response.ok){const result=await response.json().catch(()=>({}));if(!current())return;if(response.status===410){metadata.status='cleaned';throw new Error('临时资料已清理，请重新生成后下载。');}throw new Error(result.error||'文件下载失败，请稍后重试。');}
   const expected={xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',pdf:'application/pdf'}[format];
   if(!expected||String(response.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()!==expected)throw new Error('返回的文件格式不正确，请刷新后重试。');
   const file=await response.blob();if(!current())return;
@@ -36,22 +36,6 @@ function documentFieldList(fields){
  const list=node('dl',{class:'document-fields'});
  for(const [label,value] of fields){const pair=node('div');pair.append(node('dt',{},label),node('dd',{},documentValue(value)||'\u00a0'));list.append(pair);}
  return list;
-}
-function parseDocumentPrintPages(value,totalPages){
- if(typeof value!=='string'||!Number.isInteger(totalPages)||totalPages<1)throw new Error('打印页码无效，请重新打开预览。');
- const text=value.trim().replace(/[，、]/g,',');
- if(!text||text.length>1000)throw new Error('请填写页码，例如 1-3,5。');
- const selected=new Set();
- for(const part of text.split(',')){
-  const match=/^\s*([1-9]\d*)\s*(?:-\s*([1-9]\d*)\s*)?$/.exec(part);
-  if(!match)throw new Error('页码格式不正确，请使用 1-3,5，不留空项。');
-  const first=Number(match[1]),last=match[2]?Number(match[2]):first;
-  if(!Number.isSafeInteger(first)||!Number.isSafeInteger(last)||last<first||last>totalPages)throw new Error('页码超出范围，请填写 1 至 '+totalPages+' 页，起始页不能大于结束页。');
-  for(let page=first;page<=last;page++)selected.add(page);
- }
- const pages=[...selected].sort((a,b)=>a-b),ranges=[];
- for(let index=0;index<pages.length;index++){const first=pages[index];let last=first;while(index+1<pages.length&&pages[index+1]===last+1)last=pages[++index];ranges.push(first===last?String(first):first+'-'+last);}
- return {pages,canonical:ranges.join(','),count:pages.length};
 }
 function documentPrintRequestId(){
  if(typeof crypto.randomUUID==='function')return crypto.randomUUID();

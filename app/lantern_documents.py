@@ -3,10 +3,8 @@ from __future__ import annotations
 import csv
 import copy
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
-import hashlib
+from decimal import Decimal
 import io
-import json
 from pathlib import Path
 import posixpath
 import re
@@ -38,6 +36,9 @@ def decimal_text(value):
     return format(number, 'f').rstrip('0').rstrip('.') if '.' in format(number, 'f') else format(number, 'f')
 
 
+XML_LIMIT = 48 * 1024 * 1024
+
+
 def safe_zip(data):
     package = zipfile.ZipFile(io.BytesIO(data))
     names = package.namelist()
@@ -49,6 +50,26 @@ def safe_zip(data):
             package.close()
             raise ValueError('Office文件部件路径无效')
     return package
+
+
+def check_zip_xml_safety(package, xml_limit=XML_LIMIT):
+    """流式校验 ZIP 内 XML/RELS 真实解压总字节上限并拦截 DOCTYPE/ENTITY 实体声明。"""
+    xml_entries = [item for item in package.infolist()
+                   if item.filename.lower().endswith((".xml", ".rels"))]
+    if sum(item.file_size for item in xml_entries) > xml_limit:
+        raise ValueError("工作簿的表格内容过大，请将生产单拆分后再试。")
+    total_xml_bytes = 0
+    for item in xml_entries:
+        chunks = []
+        with package.open(item) as stream:
+            while chunk := stream.read(65536):
+                total_xml_bytes += len(chunk)
+                if total_xml_bytes > xml_limit:
+                    raise ValueError("工作簿的表格内容过大，请将生产单拆分后再试。")
+                chunks.append(chunk)
+        content = b"".join(chunks).replace(b"\x00", b"")
+        if re.search(rb"<!\s*(?:DOCTYPE|ENTITY)\b", content, re.I):
+            raise ValueError("不支持含自定义 XML 声明的工作簿。")
 
 
 def workbook_parts(package):
