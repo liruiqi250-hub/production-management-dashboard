@@ -1,4 +1,4 @@
-"""钉钉授权码登录；仅本机私有配置，绑定既有账号，不按昵称赋权。"""
+"""钉钉直接登录（端内免登与网页扫码）；管理员为李睿琪与曾悦，其余企业同事直接进入，不按昵称赋权。"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -8,13 +8,13 @@ import ipaddress
 import json
 import re
 import secrets
-import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlencode, urlsplit
 
+from app.office import canonical_name, office_policy
 from app.store import TZ, digest, now
 
 OAUTH_COOKIE = "dino_ding_oauth"
@@ -24,6 +24,47 @@ HANDOFF_COOKIE_CLEAR = HANDOFF_COOKIE + "=; Path=/; HttpOnly; SameSite=Strict; M
 HANDOFF_SECONDS = 90
 _HANDOFF_DOMAIN = b"dayang.dingtalk.oauth-handoff.v1\0"
 SCOPE = "openid corpid Contact.User.Read"
+
+
+def _clean_display_name(value):
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value.strip() if ord(ch) >= 32)
+    return cleaned[:40].strip()
+
+
+def _unpack_identity(identity):
+    if isinstance(identity, dict):
+        return (
+            identity.get("subject"),
+            _clean_display_name(identity.get("display_name")),
+            _clean_display_name(identity.get("verified_name")),
+        )
+    if isinstance(identity, str):
+        return identity, "", ""
+    raise LoginError("钉钉未返回有效身份，请重试")
+
+
+def _match_unbound_office_editor(conn, corp_id, verified_name, workspace):
+    """仅依据企业通信录核验姓名精确唯一认领尚未绑定的办公室编辑账号；绝不认领管理员。"""
+    if not verified_name:
+        return None
+    office = office_policy(workspace)
+    target = canonical_name(verified_name, office)
+    if not target:
+        return None
+    rows = conn.execute(
+        """SELECT username, display_name FROM users
+           WHERE active=1 AND role='editor'
+             AND NOT EXISTS (SELECT 1 FROM dingtalk_identities d WHERE d.corp_id=? AND d.username=users.username)""",
+        (corp_id,),
+    ).fetchall()
+    matches = [
+        row["username"]
+        for row in rows
+        if (canonical_name(row["username"], office) or canonical_name(row["display_name"], office)) == target
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 class LoginError(ValueError):
@@ -95,13 +136,8 @@ class DingTalkLogin:
         if not self.enabled:
             return result
         result["login_url"] = self.origin + "/auth/dingtalk/start"
-        with self.store.connect() as conn:
-            result["binding_pending"] = bool(pending and conn.execute(
-                "SELECT 1 FROM dingtalk_pending WHERE token_hash=? AND expires>? AND corp_id=?",
-                (digest(pending), now(), self.config["corp_id"])).fetchone())
-            if result["binding_pending"]:
-                result["approval_code"] = digest(pending)[:12].upper()
-            if username:
+        if username:
+            with self.store.connect() as conn:
                 result["bound"] = bool(conn.execute(
                     "SELECT 1 FROM dingtalk_identities WHERE corp_id=? AND username=?",
                     (self.config["corp_id"], username)).fetchone())
@@ -233,24 +269,86 @@ class DingTalkLogin:
         except (OSError, ValueError, TypeError, KeyError):
             # 通知路由配置异常不能影响原有免登；身份和权限仍由finish_identity校验。
             pass
-        return subject
+        verified_name = _clean_display_name(result.get("name") if isinstance(result, dict) else "")
+        return {"subject": subject, "display_name": verified_name, "verified_name": verified_name}
 
-    def finish_identity(self, subject):
+    def _upgrade_temp_viewer_if_matched(self, conn, subject_hash, temp_user, verified_name):
+        if not (temp_user["username"].startswith("dd_") and temp_user["role"] == "viewer" and verified_name):
+            return None
+        office_user = _match_unbound_office_editor(conn, self.config["corp_id"], verified_name, self.store.workspace)
+        if not office_user:
+            return None
+        temp_name = temp_user["username"]
+        conn.execute(
+            "UPDATE dingtalk_identities SET username=? WHERE corp_id=? AND subject_hash=?",
+            (office_user, self.config["corp_id"], subject_hash),
+        )
+        conn.execute("UPDATE api_tokens SET username=? WHERE username=?", (office_user, temp_name))
+        conn.execute("UPDATE sessions SET username=? WHERE username=?", (office_user, temp_name))
+        conn.execute("DELETE FROM users WHERE username=?", (temp_name,))
+        conn.execute(
+            "INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+            (now(), office_user, "auto_link_dingtalk", temp_name, "{}"),
+        )
+        return conn.execute("SELECT * FROM users WHERE username=? AND active=1", (office_user,)).fetchone()
+
+    def finish_identity(self, identity):
+        subject, display_name, verified_name = _unpack_identity(identity)
+        if not isinstance(subject, str) or not 1 <= len(subject) <= 256 or any(ord(c) < 32 for c in subject):
+            raise LoginError("钉钉未返回有效身份，请重试")
         subject_hash = digest(subject)
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             binding = conn.execute("SELECT username FROM dingtalk_identities WHERE corp_id=? AND subject_hash=?",
                                    (self.config["corp_id"], subject_hash)).fetchone()
             if binding:
-                user = conn.execute("SELECT * FROM users WHERE username=? AND active=1", (binding["username"],)).fetchone()
-                if not user:
-                    raise LoginError("看板账号已停用，请联系李睿琪")
+                user = conn.execute("SELECT * FROM users WHERE username=?", (binding["username"],)).fetchone()
+                if not user or not user["active"]:
+                    raise LoginError("看板账号已停用，请联系管理员")
+                upgraded = self._upgrade_temp_viewer_if_matched(conn, subject_hash, user, verified_name)
+                return {"session": self._session(conn, upgraded or user)}
+
+            office_user = _match_unbound_office_editor(conn, self.config["corp_id"], verified_name, self.store.workspace)
+            if office_user:
+                conn.execute(
+                    "INSERT INTO dingtalk_identities VALUES(?,?,?,?)",
+                    (self.config["corp_id"], subject_hash, office_user, now()),
+                )
+                conn.execute(
+                    "INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                    (now(), office_user, "auto_bind_dingtalk", office_user, "{}"),
+                )
+                user = conn.execute("SELECT * FROM users WHERE username=? AND active=1", (office_user,)).fetchone()
                 return {"session": self._session(conn, user)}
-            pending = secrets.token_urlsafe(32)
-            expires = (datetime.now(TZ) + timedelta(minutes=10)).isoformat(timespec="seconds")
-            conn.execute("INSERT INTO dingtalk_pending VALUES(?,?,?,?)",
-                         (digest(pending), self.config["corp_id"], subject_hash, expires))
-            return {"pending": pending}
+
+            username = f"dd_{subject_hash[:16]}"
+            label = display_name or "钉钉用户"
+            existing = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            if existing:
+                if not existing["active"]:
+                    raise LoginError("看板账号已停用，请联系管理员")
+            else:
+                conn.execute(
+                    "INSERT INTO users(username,display_name,role,salt,password_hash,active,must_change_password) "
+                    "VALUES(?,?,'viewer',?,'!',1,0)",
+                    (username, label, secrets.token_hex(16)),
+                )
+                conn.execute(
+                    "INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                    (
+                        now(),
+                        username,
+                        "auto_register_dingtalk_viewer",
+                        username,
+                        json.dumps({"source": "workbench" if verified_name else "oauth"}, ensure_ascii=False),
+                    ),
+                )
+            conn.execute(
+                "INSERT INTO dingtalk_identities VALUES(?,?,?,?)",
+                (self.config["corp_id"], subject_hash, username, now()),
+            )
+            user = conn.execute("SELECT * FROM users WHERE username=? AND active=1", (username,)).fetchone()
+            return {"session": self._session(conn, user)}
 
     def exchange(self, code):
         token = self._api("https://api.dingtalk.com/v1.0/oauth2/userAccessToken", {
@@ -266,7 +364,7 @@ class DingTalkLogin:
         subject = profile.get("unionId")
         if not isinstance(subject, str) or not 1 <= len(subject) <= 256 or any(ord(c) < 32 for c in subject):
             raise LoginError("钉钉未返回有效身份，请重试")
-        return subject
+        return {"subject": subject, "display_name": _clean_display_name(profile.get("nick")), "verified_name": ""}
 
     @staticmethod
     def _api(url, payload=None, access=None):
@@ -315,29 +413,26 @@ class DingTalkLogin:
             return {row[0] for row in conn.execute("SELECT username FROM dingtalk_identities WHERE corp_id=?",
                                                    (self.config["corp_id"],))}
 
-    def approve_member(self, username, code, actor):
-        """操作人须先通过管理员验证，核对员工本人从公司钉钉发来的申请码。"""
-        if not self.enabled or not isinstance(code, str) or not re.fullmatch(r"[a-fA-F0-9]{12}", code):
-            raise LoginError("请输入员工本人提供的12位申请码")
+    def bind_admin(self, admin_username, dd_username):
+        """仅在服务器本机命令行将已扫码登录的 dd_* 身份绑定到指定管理员账号。"""
+        if not self.enabled or admin_username not in {"liruiqi", "zengyue"}:
+            raise LoginError("仅支持绑定 liruiqi 或 zengyue 管理员账号")
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            matches = conn.execute(
-                "SELECT subject_hash FROM dingtalk_pending WHERE corp_id=? AND expires>? AND substr(token_hash,1,12)=?",
-                (self.config["corp_id"], now(), code.lower())).fetchall()
-            member = conn.execute("SELECT role FROM users WHERE username=? AND active=1", (username,)).fetchone()
-            if len(matches) != 1 or not member:
-                raise LoginError("申请已过期或人员未启用，请核对后重试")
-            if member["role"] == "admin" and actor != "local-bootstrap":
-                raise LoginError("首次管理员身份须在服务器本机确认")
-            subject = matches[0]["subject_hash"]
-            try:
-                conn.execute("INSERT INTO dingtalk_identities VALUES(?,?,?,?)",
-                             (self.config["corp_id"], subject, username, now()))
-            except sqlite3.IntegrityError:
-                raise LoginError("人员或钉钉身份已有绑定，请核对原记录") from None
-            conn.execute("DELETE FROM dingtalk_pending WHERE corp_id=? AND subject_hash=?", (self.config["corp_id"], subject))
-            conn.execute("INSERT INTO audit(time,username,action,details_json) VALUES(?,?,?,?)",
-                         (now(), actor, "approve_dingtalk", json.dumps({"member": username})))
+            admin_row = conn.execute("SELECT username FROM users WHERE username=? AND role='admin' AND active=1", (admin_username,)).fetchone()
+            src = conn.execute("SELECT subject_hash FROM dingtalk_identities WHERE corp_id=? AND username=?", (self.config["corp_id"], dd_username)).fetchone()
+            if not admin_row or not src:
+                raise LoginError("管理员或源钉钉登录记录不存在")
+            existing = conn.execute("SELECT 1 FROM dingtalk_identities WHERE corp_id=? AND username=?", (self.config["corp_id"], admin_username)).fetchone()
+            if existing:
+                raise LoginError("该管理员账号已绑定钉钉身份")
+            conn.execute("UPDATE dingtalk_identities SET username=? WHERE corp_id=? AND subject_hash=?", (admin_username, self.config["corp_id"], src["subject_hash"]))
+            conn.execute("DELETE FROM sessions WHERE username=?", (dd_username,))
+            if dd_username.startswith("dd_"):
+                conn.execute("UPDATE api_tokens SET username=? WHERE username=?", (admin_username, dd_username))
+                conn.execute("DELETE FROM users WHERE username=?", (dd_username,))
+            conn.execute("INSERT INTO audit(time,username,action,item_id,details_json) VALUES(?,?,?,?,?)",
+                         (now(), "local-bootstrap", "bind_admin_dingtalk", admin_username, "{}"))
 
     def authenticate_session(self, token):
         # 旧版本的密码与钉钉会话格式相同，升级时均须重新验证。完整令牌的哈希参与数据库校验。
@@ -376,12 +471,12 @@ if __name__ == "__main__":
     from pathlib import Path
     from app.store import Store
 
-    parser = argparse.ArgumentParser(description="在服务器本机确认首次管理员的公司钉钉身份")
-    parser.add_argument("--first-admin", action="store_true", required=True)
-    parser.parse_args()
+    parser = argparse.ArgumentParser(description="在服务器本机将已登录的钉钉身份关联到指定管理员账号")
+    parser.add_argument("--bind-admin", nargs=2, metavar=("ADMIN_USERNAME", "DD_USERNAME"), required=True)
+    args = parser.parse_args()
     ding = DingTalkLogin(Store(Path(__file__).resolve().parents[1]))
     try:
-        ding.approve_member("liruiqi", input("核对李睿琪本人后输入其钉钉申请码：").strip(), "local-bootstrap")
+        ding.bind_admin(args.bind_admin[0], args.bind_admin[1])
     except LoginError as error:
         parser.exit(1, str(error) + "\n")
-    print("已关联管理员身份，请重新使用钉钉登录。")
+    print("已完成管理员钉钉身份绑定，请重新使用钉钉登录。")

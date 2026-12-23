@@ -190,8 +190,6 @@ test('pageshow非BFCache恢复与不可见visibilitychange不触发探测', asyn
 });
 
 for (const [label, change] of [
-  ['绑定表单可见', h => { h.element('dingtalk-binding').hidden = false; }],
-  ['绑定状态待确认', h => h.read('dingtalkInfo.binding_pending=true')],
   ['业务页已打开', h => { h.element('application').hidden = false; h.element('login-screen').hidden = true; }],
   ['页面不可见', h => { h.document.visibilityState = 'hidden'; h.document.hidden = true; }],
   ['已确认身份的错误恢复面板', h => { h.state.user = me('verified').user; h.element('login-error').textContent = '身份已确认，资料暂未载入'; }],
@@ -205,8 +203,6 @@ for (const [label, change] of [
 for (const [label, change] of [
   ['epoch变化', h => { h.state.dataEpoch++; }],
   ['csrf变化', h => { h.state.csrf = 'new-session'; }],
-  ['出现绑定表单', h => { h.element('dingtalk-binding').hidden = false; }],
-  ['服务端绑定状态变化', h => h.read('dingtalkInfo.binding_pending=true')],
 ]) test('probe晚到200遇到' + label + '不会再启动load', async () => {
   const h = harness(); await h.ready(); h.trigger('focus'); const probe = h.pending('/api/me'), before = h.calls.length;
   change(h); await h.status(probe, 200);
@@ -266,6 +262,7 @@ test('内置钉钉入口网络故障可原地重试，失败时不读取旧用�
  assert.equal(h.element('login-screen').hidden,false);assert.equal(h.element('login-load-retry').hidden,false);assert.equal(h.read('state.user'),null);
  h.element('login-load-retry').emit('click');await flush();
  assert.equal(h.calls.length,2);assert.equal(h.calls[1].url,'/api/auth/dingtalk');
- await h.reply('/api/auth/dingtalk',{enabled:true,oauth_handoff:'binding',binding_pending:true});
- assert.equal(h.element('dingtalk-binding').hidden,false);assert.equal(h.calls.length,2);
+ await h.reply('/api/auth/dingtalk',{enabled:true,oauth_handoff:'session',binding_pending:false});
+ await h.reply('/api/me',me('retry-user'));await h.reply('/api/dashboard',snapshot('retry-user'));await h.reply('/api/production',production('retry-user'));
+ assert.equal(h.element('application').hidden,false);assert.equal(h.read('state.user.username'),'retry-user');
 });

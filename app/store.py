@@ -81,6 +81,7 @@ class Store:
             if "must_change_password" not in columns:
                 conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("UPDATE users SET role='admin' WHERE username='zengyue' AND role!='admin'")
         self.bootstrap_users()
 
     @contextmanager
@@ -100,7 +101,7 @@ class Store:
         with self.connect() as conn:
             if conn.execute("SELECT count(*) FROM users").fetchone()[0]:
                 return
-            for username, display, role in [("liruiqi", "李睿琪", "admin"), ("zengyue", "曾悦", "viewer")]:
+            for username, display, role in [("liruiqi", "李睿琪", "admin"), ("zengyue", "曾悦", "admin")]:
                 conn.execute("INSERT INTO users(username,display_name,role,salt,password_hash,active,must_change_password) "
                              "VALUES(?,?,?,?,?,1,0)", (username, display, role, secrets.token_hex(16), "!"))
 

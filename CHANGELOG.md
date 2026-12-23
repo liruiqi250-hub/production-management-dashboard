@@ -1,3 +1,10 @@
+# V0.3.58 — 2026-12-22
+
+- 取消手动“关联钉钉”与“申请码”流程，改为公司钉钉免绑定直接登录：`app/dingtalk_login.py` 支持企业内部成员通过钉钉端内免登与网页扫码 OAuth 直接进入看板。端内免登依据企业通讯录核验 `name` 自动匹配尚未绑定的办公室编辑账号（`银小芹`、`王星`、`郭逸`、`张利伟`，含从此前网页扫码临时只读账号自动无损合并升级），其余同事自动建档为持久化 `viewer` 只读身份；严禁仅凭个人可修改的网页 OAuth `nick` 认领编辑或管理员权限，并在 `app/permissions.py` 收紧 `viewer` 不匹配 `office_name`。
+- 确立李睿琪与曾悦双管理员机制：`app/store.py` 首次初始化与存量数据库启动均保障 `liruiqi` 与 `zengyue` 同为 `admin`，具备对等完整管理与整理/建档操作权限（通知固定路由仍保留原群、曾悦领导专报与李睿琪个人专报）。
+- 下线全部额外账号管理界面与接口：`app/server.py` 将 `/api/users`（GET/POST/PATCH）及 `/api/auth/dingtalk/approve` 统一收口为 `410 Gone`；`web/index.html` 与 `web/app.js` 移除登录页申请码表单及页面「人员授权管理 / 关联钉钉」模块，原页签简化为「只读接口与说明」（保留个人只读 API 令牌与说明）。
+- 同步递增 `V0.3.58` 版本号与静态资源参数，在 `private/rollback/V0.3.57_before_V0.3.58_20261222` 保留更新前源码及真实库完整备份，更新相关前后端及 Launcher 回归测试。
+
 # V0.3.57 — 2026-12-21
 
 - 修复钉钉每日日报、卡片按钮与整理异常提醒仍指向旧入口域名的问题：`app/remote_access.py` 新增 `RemoteGateway.notification_origin` 解析器，保留既有回环网关 `origin`（`https://kanban.1800813.xyz`）供 `gateway.mjs` 身份校验不变，同时在已部署公司公网网关（`automation/company-gateway/gateway.mjs` 与 `company/connector.token`）或显式配置 `notification_origin` 时，统一将 [dingtalk_notifications.py](app/dingtalk_notifications.py) 与 [notification_cards.py](app/notification_cards.py) 的「打开看板」「下载日报 PDF」及文本提醒链接切换至正在运行的 `https://kanban.oceanart.top/`。

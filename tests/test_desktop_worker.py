@@ -69,13 +69,15 @@ class DesktopWorkerTests(unittest.TestCase):
 
     def test_rejects_untrusted_fields_operation_and_unprivileged_actor(self):
         self.start_server()
-        for op, fields in [("start", {"username": "zengyue"}), ("start", {"username": "liruiqi", "path": "test"}),
+        for op, fields in [("start", {"username": "test_editor"}), ("start", {"username": "liruiqi", "path": "test"}),
                            ("anything", {}), ("printing", {"arguments": []})]:
             with self.subTest(operation=op, fields=fields):
                 with self.assertRaises(ValueError):
                     self.client._call(op, **fields)
         self.jobs.start.assert_not_called()
         self.printing.status.assert_not_called()
+        self.assertEqual(self.client._call("start", username="zengyue")["state"], "queued")
+        self.jobs.start.assert_called_once_with("zengyue")
 
     def test_captured_request_cannot_be_replayed_on_another_connection(self):
         self.start_server()

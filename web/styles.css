@@ -246,7 +246,8 @@ main { margin: 0 auto 0 var(--rail-width); padding: 24px 32px 40px; max-width: 1
 .team-grid article { border: 0; border-radius: 0; background: transparent; padding: 16px 20px; }
 .team-grid article+article { border-left: 1px solid var(--line); }
 .team-grid p { font-size: 13px; color: var(--muted); }
-.access-grid { gap: 24px; }
+.access-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+.access-grid #token-form { max-width: 560px; }
 .panel form { gap: 14px; }
 .panel h3 { margin-bottom: 8px; }
 .after-case { padding: 0 20px; }

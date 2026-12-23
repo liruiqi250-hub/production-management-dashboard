@@ -1,7 +1,5 @@
 """全部虚构数据；验证优先计时、售后人工结果、权限和任务失败不改台账。"""
-import copy
 from datetime import datetime
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +7,7 @@ from unittest.mock import patch
 
 from tests.dingtalk_fixture import member_session
 from app.after_sales import AfterSales
-from app.jobs import Jobs, ACTIVE, check_manifest, file_lock, finalize_job, verify_candidates, write_json, run_job, codex_options
+from app.jobs import Jobs, check_manifest, file_lock, finalize_job, write_json, run_job, codex_options
 from app.store import Store, TZ
 from app.workdays import priority, is_workday
 from tests.test_store_server import StoreServerTests, synthetic_snapshot
@@ -179,20 +177,21 @@ class JobTests(unittest.TestCase):
 
 class UnifiedApiTests(StoreServerTests):
     def test_new_routes_readonly_and_worker_authorization(self):
-        login = member_session(self.server, "zengyue")
+        login = member_session(self.server, "test_editor")
         headers = {"Cookie": "dino_session=" + login["token"], "X-CSRF-Token": login["csrf"]}
         status, _, _ = self.request("GET", "/api/v1/after-sales", headers=headers)
         self.assertEqual(status, 200)
         status, _, _ = self.request("POST", "/api/jobs", {}, headers)
         self.assertEqual(status, 403)
-        login = member_session(self.server, "liruiqi")
-        headers = {"Cookie": "dino_session=" + login["token"], "X-CSRF-Token": login["csrf"]}
-        with patch.object(self.server.jobs, "start", return_value={"state": "queued"}) as start:
-            status, _, _ = self.request("POST", "/api/jobs", {}, headers)
-            self.assertEqual(status, 202)
-            self.assertEqual(start.call_count, 1)
-            status, _, _ = self.request("POST", "/api/jobs", {"command": "unsafe"}, headers)
-            self.assertEqual(status, 400)
+        for admin_name in ("zengyue", "liruiqi"):
+            login = member_session(self.server, admin_name)
+            headers = {"Cookie": "dino_session=" + login["token"], "X-CSRF-Token": login["csrf"]}
+            with patch.object(self.server.jobs, "start", return_value={"state": "queued"}) as start:
+                status, _, _ = self.request("POST", "/api/jobs", {}, headers)
+                self.assertEqual(status, 202)
+                self.assertEqual(start.call_count, 1)
+                status, _, _ = self.request("POST", "/api/jobs", {"command": "unsafe"}, headers)
+                self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":

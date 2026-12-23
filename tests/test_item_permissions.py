@@ -74,7 +74,7 @@ class ItemPermissionsTests(unittest.TestCase):
             for ident in ('OWN','OTHER','NONE'):self.assertEqual(self.patch('/api/after-sales/2026-09:大洋:'+ident,{'status':'待检查'},actor)[0],200)
         self.assertEqual(self.patch('/api/items/'+self.unassigned,{'owner':'张英'},self.boss)[0],200)
         self.assertEqual(self.patch('/api/after-sales/2026-09:大洋:NONE',{'owner':'张英'},self.boss)[0],200)
-        self.assertEqual(self.request('POST','/api/users',{'username':'not_allowed','display_name':'虚构','role':'editor'},self.boss)[0],403)
+        self.assertEqual(self.request('POST','/api/users',{'username':'not_allowed','display_name':'虚构','role':'editor'},self.boss)[0],410)
 
     def test_reassignment_uses_current_override_and_rechecks_each_write(self):
         self.assertEqual(self.patch('/api/items/'+self.own,{'owner':'银小芹'},self.admin)[0],200)

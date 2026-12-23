@@ -228,7 +228,7 @@ function resetDashboardViews(){
  if(typeof productionSearchTimer!=='undefined')clearTimeout(productionSearchTimer);
  if(typeof productionSearchComposing!=='undefined')productionSearchComposing=false;
 }
-function clearPrivateView(){state.loginSummary=null;updateLoginSummary();resetDashboardViews();clearBusinessDraftUser();state.snapshot=null;state.production=null;state.productionDocumentViews=null;$('production-search').value='';$('production-search-clear').hidden=true;$('production-search-result').textContent='';state.selected=null;state.staffOwner=null;state.staffExpanded=false;state.defaultViewUser=null;for(const id of ['token-secret','token-list','user-list','item-list','work-list','completed-list','item-detail','after-sales-list','priority-list','staff-summary','staff-list','staff-list-title','staff-total','login-view-note','production-orders'])clear($(id));$('staff-detail').hidden=true;$('token-secret').hidden=true;$('export-status').textContent='';$('token-form').reset();if($('detail-dialog').open)$('detail-dialog').close();}
+function clearPrivateView(){state.loginSummary=null;updateLoginSummary();resetDashboardViews();clearBusinessDraftUser();state.snapshot=null;state.production=null;state.productionDocumentViews=null;$('production-search').value='';$('production-search-clear').hidden=true;$('production-search-result').textContent='';state.selected=null;state.staffOwner=null;state.staffExpanded=false;state.defaultViewUser=null;for(const id of ['token-secret','token-list','item-list','work-list','completed-list','item-detail','after-sales-list','priority-list','staff-summary','staff-list','staff-list-title','staff-total','login-view-note','production-orders'])clear($(id));$('staff-detail').hidden=true;$('token-secret').hidden=true;$('export-status').textContent='';$('token-form').reset();if($('detail-dialog').open)$('detail-dialog').close();}
 function showLogin(){loadSequence++;state.sectionErrors={};$('dingtalk-auto-screen').hidden=true;$('application').hidden=true;$('login-screen').hidden=false;state.user=null;state.csrf=null;state.rangeEdited=false;state.priorityExpanded=false;$('priority-owner-filter').value='all';$('owner-filter').value='all';clearTimeout(jobTimer);lastJob=null;clearPrivateView();$('login-error').textContent='';return {sequence:loadSequence,epoch:state.dataEpoch};}
 let loadSequence=0;
 function loginSummaryFrom(value){
@@ -327,8 +327,8 @@ async function load(options={}){
   setBusinessDraftUser(me.user.username);state.user=me.user;state.csrf=me.csrf;state.lanUrl=resolvedLanUrl;
   state.loginSummary=state.snapshot||bootDashboard?null:loginSummaryFrom(me.summary);
   expectedSession=state.csrf;identityConfirmed=true;state.loginLoadRunning=true;state.sectionErrors={};
-  $('user-name').textContent=me.user.display_name+' · '+({admin:'管理',editor:'处理事项',viewer:'查看'}[me.user.role]||'查看');
-  $('user-management').hidden=me.user.role!=='admin';$('manual-item-panel').hidden=me.user.role!=='admin';$('run-button').hidden=me.user.role!=='admin';
+  $('user-name').textContent=me.user.display_name+' · '+({admin:'管理员',editor:'处理事项',viewer:'查看'}[me.user.role]||'查看');
+  $('manual-item-panel').hidden=me.user.role!=='admin';$('run-button').hidden=me.user.role!=='admin';
   $('login-screen').hidden=true;$('dingtalk-auto-screen').hidden=true;$('application').hidden=false;showError('');
   if(bootDashboard&&bootProduction){
    stage='render';state.loginLoadStage=stage;
@@ -419,7 +419,7 @@ function initLoginView(){
  const owner=own||'all';state.staffOwner=owner;state.staffExpanded=false;state.priorityExpanded=false;state.selected=null;
  initOwnerFilter('priority-owner-filter');$('priority-owner-filter').value=owner;$('owner-filter').value=owner;$('after-sales-owner').value=owner;
  $('status-filter').value='open';$('group-filter').value='all';$('carry-filter').checked=true;
- $('login-view-note').textContent=own?'登录默认查看'+own+'的待处理事项，可点击其他姓名或全部切换。':manager?'登录默认查看全部人员的待处理事项，可点击姓名查看个人清单；已完成可通过状态筛选查看。':'该账号尚未关联办公室跟进人，默认查看全部；请联系李睿琪确认账号与跟进人的对应关系。';
+ $('login-view-note').textContent=own?'登录默认查看'+own+'的待处理事项，可点击其他姓名或全部切换。':manager?'登录默认查看全部人员的待处理事项，可点击姓名查看个人清单；已完成可通过状态筛选查看。':'当前为只读查看权限，默认查看全部已登记未结事项；已完成可通过状态筛选查看。';
  state.defaultViewUser=user.username;setPage(state.page||dashboardEntryPage||'overview');if(!own)window.scrollTo({top:0});
  return own&&!dashboardEntryPage?user.username:null;
 }
@@ -457,7 +457,7 @@ function jumpToAfterSalesCase(id){
  if(detail){detail.open=true;detail._ensureRendered?.();detail.scrollIntoView({block:'start'});detail.querySelector('summary').focus({preventScroll:true});}
 }
 function canEditItem(item){const p=state.user?.permissions;return Boolean(p?.manage_all||p?.can_write&&p.office_name&&item?.owner===p.office_name);}
-function itemReadOnlyText(item){if(!state.user?.permissions?.can_write)return '此账号仅有查看权限。';return item.owner?'此事项由'+item.owner+'跟进，你可以查看；修改由该跟进人、李睿琪或曾悦处理。':'此事项待分派，请由李睿琪或曾悦分派后处理。';}
+function itemReadOnlyText(item){if(!state.user?.permissions?.can_write)return '当前账号仅可查看，不可修改事项或工序状态。';return item.owner?'此事项由'+item.owner+'跟进，你可以查看；修改由该跟进人、李睿琪或曾悦处理。':'此事项待分派，请由李睿琪或曾悦分派后处理。';}
 function canEditPiece(piece){if(state.user?.permissions?.manage_all)return true;return Boolean(piece.links.length&&piece.links.every(link=>{const items=link.item_type==='production'?state.snapshot.items:state.snapshot.after_sales?.cases||[];return canEditItem(items.find(i=>i.id===link.item_id));}));}
 function officeOwnerSelect(item){const select=node('select',{name:'owner'});select.append(node('option',{value:''},'待分派'));for(const name of state.snapshot.office_staff||[])select.append(node('option',{value:name},name));select.value=(state.snapshot.office_staff||[]).includes(item?.owner)?item.owner:'';select.disabled=!state.user.permissions?.manage_all;return select;}
 function ownerText(item){return (item.owner||'跟进人待判断')+' · '+(item.owner_basis?.label||'依据待补');}
@@ -491,7 +491,7 @@ async function hydrateItemDetail(item,box,ownerSlot,evidenceSlot){
   }
  }
 }
-function renderDetail(item){const box=$('item-detail'),changed=box.dataset.itemId!==(item?.id||'');clear(box);box.dataset.itemId=item?.id||'';if(changed){box.scrollTop=0;$('detail-dialog').scrollTop=0;}if(!item){box.append(node('h3',{},'选择事项查看依据'));return;}const heading=node('div',{class:'detail-heading'});heading.append(node('h3',{},item.title),node('div',{class:'small muted'},item.category+' · '+item.group),badge(item.status));box.append(heading);const body=node('div',{class:'detail-body',tabindex:'0','aria-label':'事项正文，可滚动查看'});box.append(body);const dl=node('dl');for(const [label,value] of [['办公室跟进人',ownerText(item)],['原消息发言人',(item.communication_participants||[]).join('、')||'未记录'],['期限',item.deadline||'未明确'],['复核状态',item.review_state||'待复核'],['完成范围',item.closure_scope||'尚未确认关闭'],['最近反馈',textDate(item.last_seen)],['工作日跟踪',item.priority?.workdays===null?item.priority.basis:('已'+(item.priority?.workdays||0)+'个工作日；起算 '+textDate(item.priority?.since))]])dl.append(node('dt',{},label),node('dd',{},value));const ownerSlot=ownerEvidence(item);const evidenceSlot=renderEvidenceBlock(item);body.append(dl,ownerSlot,node('h3',{},'完整事项说明'),node('p',{class:'full-summary'},item.summary||'暂无补充说明'),evidenceSlot);if(item.lite)void hydrateItemDetail(item,box,ownerSlot,evidenceSlot);if(item.progress_notes?.length){const records=node('details');records.append(node('summary',{},'人工处理记录（'+item.progress_notes.length+'条）'));for(const record of item.progress_notes)records.append(node('p',{class:'evidence'},textDate(record.time)+' · '+record.name+'：'+record.note));body.append(records);}const next=node('div',{class:'next-step small'});next.append(node('h3',{},'下一步'),node('p',{},item.next_step||'由李睿琪复核后补充'));body.append(next);if(canEditItem(item)){const form=node('form',{class:'edit-form',id:'item-followup-form'});form.append(node('h3',{},'更新跟进信息'));const row=node('div',{class:'form-row'});const ownerLabel=node('label',{},'办公室跟进人');const owner=officeOwnerSelect(item);ownerLabel.append(owner);const deadlineLabel=node('label',{},'已确认期限 / 原文');const deadline=node('input',{name:'deadline',maxlength:'200',placeholder:'未承诺时留空'});deadline.value=item.deadline||'';deadlineLabel.append(deadline);row.append(ownerLabel,deadlineLabel);const statusLabel=node('label',{},'状态');const statusSelect=node('select',{name:'status'});for(const s of statuses)statusSelect.append(node('option',{value:s},s==='已解决'?'已完成':s));statusSelect.value=item.status;statusLabel.append(statusSelect);const noteLabel=node('label',{},'处理说明 / 完成依据（选填）');noteLabel.append(node('textarea',{name:'closure_note',rows:'3',maxlength:'2000',placeholder:'可补充实际处理结果或来源；不填也可以保存或标记完成。'}));const scopeLabel=node('label',{},'完成范围');const scope=node('input',{name:'closure_scope',maxlength:'2000',placeholder:'例如：仅本轮造型确认；后续制作继续跟进'});scope.value=item.status==='已解决'?(item.closure_scope||''):'';scopeLabel.append(scope);const result=node('p',{class:'small detail-save-status',role:'status','aria-live':'polite'});const save=node('button',{class:'primary',type:'submit',form:'item-followup-form'},'保存跟进信息');const complete=node('button',{type:'button'},'标记已完成');complete.addEventListener('click',()=>{statusSelect.value='已解决';result.textContent='已选择完成，点击保存即可；说明可留空。';form.dispatchEvent(new Event('change',{bubbles:true}));});form.append(row,confirmOwnerButton(item,owner,'/api/items/',result),statusLabel,noteLabel,scopeLabel);trackDraft(form,'item:'+item.id,result);form.addEventListener('submit',async e=>{e.preventDefault();save.disabled=true;const submitted=draftSnapshot(form);try{const values=Object.fromEntries(new FormData(form));if(values.status===item.status&&values.status==='已解决'&&!values.closure_note.trim())delete values.status;const changes={...values,owner:(values.owner??item.owner??'').trim()||null,deadline:values.deadline.trim()||null,expected_updated_at:item.manual_updated_at||''};if(values.status!=='已解决'&&item.status==='已解决'&&(!values.closure_scope.trim()||values.closure_scope.trim()===(item.closure_scope||'').trim()))delete changes.closure_scope;if(changes.owner===(item.owner||null))delete changes.owner;await api('/api/items/'+encodeURIComponent(item.id),{method:'PATCH',body:changes});if(!draftRequestCurrent(form))return;acknowledgeDraft(form,submitted,{closure_note:''});await load();if(!draftRequestCurrent(form))return;const feedback=$('item-detail').querySelector('.detail-save-status');if(feedback)feedback.textContent=item.title+'：已保存';}catch(err){result.textContent=err.status===409?(err.message+'（请点上方“刷新”同步最新状态）'):err.message;result.className='error small';}finally{save.disabled=false;}});body.append(form);const actions=node('div',{class:'detail-actions','aria-label':'保存事项'});actions.append(complete,save,result);box.append(actions);}else body.append(node('p',{class:'small muted next-step'},itemReadOnlyText(item)));}
+function renderDetail(item){const box=$('item-detail'),changed=box.dataset.itemId!==(item?.id||'');clear(box);box.dataset.itemId=item?.id||'';if(changed){box.scrollTop=0;$('detail-dialog').scrollTop=0;}if(!item){box.append(node('h3',{},'选择事项查看依据'));return;}const heading=node('div',{class:'detail-heading'});heading.append(node('h3',{},item.title),node('div',{class:'small muted'},item.category+' · '+item.group),badge(item.status));box.append(heading);const body=node('div',{class:'detail-body',tabindex:'0','aria-label':'事项正文，可滚动查看'});box.append(body);const dl=node('dl');for(const [label,value] of [['办公室跟进人',ownerText(item)],['原消息发言人',(item.communication_participants||[]).join('、')||'未记录'],['期限',item.deadline||'未明确'],['复核状态',item.review_state||'待复核'],['完成范围',item.closure_scope||'尚未确认关闭'],['最近反馈',textDate(item.last_seen)],['工作日跟踪',item.priority?.workdays===null?item.priority.basis:('已'+(item.priority?.workdays||0)+'个工作日；起算 '+textDate(item.priority?.since))]])dl.append(node('dt',{},label),node('dd',{},value));const ownerSlot=ownerEvidence(item);const evidenceSlot=renderEvidenceBlock(item);body.append(dl,ownerSlot,node('h3',{},'完整事项说明'),node('p',{class:'full-summary'},item.summary||'暂无补充说明'),evidenceSlot);if(item.lite)void hydrateItemDetail(item,box,ownerSlot,evidenceSlot);if(item.progress_notes?.length){const records=node('details');records.append(node('summary',{},'人工处理记录（'+item.progress_notes.length+'条）'));for(const record of item.progress_notes)records.append(node('p',{class:'evidence'},textDate(record.time)+' · '+record.name+'：'+record.note));body.append(records);}const next=node('div',{class:'next-step small'});next.append(node('h3',{},'下一步'),node('p',{},item.next_step||'由李睿琪或曾悦复核后补充'));body.append(next);if(canEditItem(item)){const form=node('form',{class:'edit-form',id:'item-followup-form'});form.append(node('h3',{},'更新跟进信息'));const row=node('div',{class:'form-row'});const ownerLabel=node('label',{},'办公室跟进人');const owner=officeOwnerSelect(item);ownerLabel.append(owner);const deadlineLabel=node('label',{},'已确认期限 / 原文');const deadline=node('input',{name:'deadline',maxlength:'200',placeholder:'未承诺时留空'});deadline.value=item.deadline||'';deadlineLabel.append(deadline);row.append(ownerLabel,deadlineLabel);const statusLabel=node('label',{},'状态');const statusSelect=node('select',{name:'status'});for(const s of statuses)statusSelect.append(node('option',{value:s},s==='已解决'?'已完成':s));statusSelect.value=item.status;statusLabel.append(statusSelect);const noteLabel=node('label',{},'处理说明 / 完成依据（选填）');noteLabel.append(node('textarea',{name:'closure_note',rows:'3',maxlength:'2000',placeholder:'可补充实际处理结果或来源；不填也可以保存或标记完成。'}));const scopeLabel=node('label',{},'完成范围');const scope=node('input',{name:'closure_scope',maxlength:'2000',placeholder:'例如：仅本轮造型确认；后续制作继续跟进'});scope.value=item.status==='已解决'?(item.closure_scope||''):'';scopeLabel.append(scope);const result=node('p',{class:'small detail-save-status',role:'status','aria-live':'polite'});const save=node('button',{class:'primary',type:'submit',form:'item-followup-form'},'保存跟进信息');const complete=node('button',{type:'button'},'标记已完成');complete.addEventListener('click',()=>{statusSelect.value='已解决';result.textContent='已选择完成，点击保存即可；说明可留空。';form.dispatchEvent(new Event('change',{bubbles:true}));});form.append(row,confirmOwnerButton(item,owner,'/api/items/',result),statusLabel,noteLabel,scopeLabel);trackDraft(form,'item:'+item.id,result);form.addEventListener('submit',async e=>{e.preventDefault();save.disabled=true;const submitted=draftSnapshot(form);try{const values=Object.fromEntries(new FormData(form));if(values.status===item.status&&values.status==='已解决'&&!values.closure_note.trim())delete values.status;const changes={...values,owner:(values.owner??item.owner??'').trim()||null,deadline:values.deadline.trim()||null,expected_updated_at:item.manual_updated_at||''};if(values.status!=='已解决'&&item.status==='已解决'&&(!values.closure_scope.trim()||values.closure_scope.trim()===(item.closure_scope||'').trim()))delete changes.closure_scope;if(changes.owner===(item.owner||null))delete changes.owner;await api('/api/items/'+encodeURIComponent(item.id),{method:'PATCH',body:changes});if(!draftRequestCurrent(form))return;acknowledgeDraft(form,submitted,{closure_note:''});await load();if(!draftRequestCurrent(form))return;const feedback=$('item-detail').querySelector('.detail-save-status');if(feedback)feedback.textContent=item.title+'：已保存';}catch(err){result.textContent=err.status===409?(err.message+'（请点上方“刷新”同步最新状态）'):err.message;result.className='error small';}finally{save.disabled=false;}});body.append(form);const actions=node('div',{class:'detail-actions','aria-label':'保存事项'});actions.append(complete,save,result);box.append(actions);}else body.append(node('p',{class:'small muted next-step'},itemReadOnlyText(item)));}
 function renderCoverage(){const s=state.snapshot,c=s.coverage||{},m=c.media||{};const p=s.period||{};$('coverage-period').textContent=`来源快照：${textDate(p.start)} 至 ${textDate(p.cutoff||p.end)}；最近导入 ${textDate(s.imported_at)}`;const media=clear($('media-metrics'));for(const [label,a,b,detail] of [['图片',m.images_exported,m.images_requested,'可用文件，不代表全部已目视'],['语音',m.voice_transcripts,m.voices_requested,'本地转写，未校对须回听'],['视频',m.videos_exported,m.videos_requested,'可用文件，不代表完整看过'],['附件',m.files_exported,m.files_requested,'具体审核范围见分析边界']]){const article=node('article');article.append(node('span',{},label),node('strong',{},`${a||0} / ${b||0}`),node('span',{class:'small muted'},detail));media.append(article);}const tbody=clear($('coverage-rows'));for(const g of c.groups||[]){const ms=g.media_stats||{};const tr=node('tr');for(const t of [g.group,g.message_count,`${ms.images_exported||0}/${ms.images_requested||0}`,`${ms.videos_exported||0}/${ms.videos_requested||0}`,g.status==='verified_empty_range'?'本机本期0条':'已读取'])tr.append(node('td',{},t));tbody.append(tr);}const limitations=clear($('limitations'));for(const l of c.limitations||[])limitations.append(node('li',{},l));}
 function renderCompleted(){
  const date=$('completed-date');if(!date.value)date.value=$('end-date').value;
@@ -511,36 +511,6 @@ async function loadAccess(){
  try{
   const t=await api('/api/tokens');const list=clear($('token-list'));
   for(const token of t.tokens){const row=node('div',{class:'token-row'});row.append(node('span',{},`${token.label} · ${token.revoked?'已吊销':'有效至 '+dateOnly(token.expires)}`));if(!token.revoked){const button=node('button',{},'吊销');button.addEventListener('click',async()=>{try{await api('/api/tokens/'+token.id,{method:'PATCH',body:{revoked:true}});await loadAccess();}catch(e){showError(e.message);}});row.append(button);}list.append(row);}
-  if(state.user.role==='admin'){
-   const u=await api('/api/users');const users=clear($('user-list'));
-   for(const user of u.users){
-    const row=node('div',{class:'user-row'});row.append(node('span',{},`${user.display_name}（${user.username}） · ${user.active?'启用':'停用'} · ${user.bound?'已关联钉钉':'待关联钉钉'}`));
-    if(user.role!=='admin'){
-     const actions=node('div',{class:'user-actions'});
-     if(user.username==='zengyue'){
-      actions.append(node('span',{class:'small muted'},'厂长管理权限（可查看与分派处理全部事项）'));
-     }else{
-      const role=node('select',{'aria-label':user.display_name+'的权限'});role.append(node('option',{value:'viewer'},'仅查看'),node('option',{value:'editor'},'处理事项'));role.value=user.role;
-      role.addEventListener('change',async()=>{try{await api('/api/users/'+encodeURIComponent(user.username),{method:'PATCH',body:{role:role.value}});await loadAccess();}catch(e){showError(e.message);}});
-      actions.append(role);
-     }
-     const toggle=node('button',{},user.active?'停用':'启用');toggle.addEventListener('click',async()=>{if(!confirm((user.active?'停用':'启用')+' '+user.display_name+' 的账号？权限变化会使原登录及令牌失效。'))return;try{await api('/api/users/'+encodeURIComponent(user.username),{method:'PATCH',body:{active:!user.active}});await loadAccess();}catch(e){showError(e.message);}});
-     actions.append(toggle);
-     if(user.active&&!user.bound){
-      const approve=node('button',{},'关联钉钉');
-      approve.addEventListener('click',async()=>{
-       const code=prompt('请在公司钉钉私聊中核对 '+user.display_name+' 本人，再输入对方提供的12位申请码。');
-       if(!code)return;
-       try{await api('/api/auth/dingtalk/approve',{method:'POST',body:{username:user.username,code:code.trim()}});await loadAccess();}
-       catch(error){showError(error.message);}
-      });
-      actions.append(approve);
-     }
-     row.append(actions);
-    }else row.append(node('span',{class:'muted'},'李睿琪管理账号'));
-    users.append(row);
-   }
-  }
  }catch(e){showError(e.message);}
 }
 $('login-load-retry')?.addEventListener('click',retryLoginLoad);
@@ -609,7 +579,6 @@ async function download(kind){
 $('completed-date').addEventListener('change',renderCompleted);$('daily-button').addEventListener('click',()=>download('daily'));$('completed-button').addEventListener('click',()=>download('completed'));$('completed-export-button').addEventListener('click',()=>download('completed'));$('weekly-button').addEventListener('click',()=>download('weekly'));
 $('close-detail').addEventListener('click',()=>$('detail-dialog').close());$('detail-dialog').addEventListener('close',()=>$('detail-home').append($('item-detail')));
 $('token-form').addEventListener('submit',async e=>{e.preventDefault();try{const data=Object.fromEntries(new FormData(e.target));data.days=Number(data.days);const token=await api('/api/tokens',{method:'POST',body:data});const box=clear($('token-secret'));box.hidden=false;box.append(node('strong',{},'仅显示这一次，请保存到你自己的私密配置。'));const field=node('input',{readonly:'',type:'text','aria-label':'个人只读令牌'});field.value=token.token;box.append(field,node('p',{class:'small'},'到期：'+textDate(token.expires)));field.addEventListener('focus',()=>field.select());await loadAccess();}catch(err){showError(err.message);}});
-$('user-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/users',{method:'POST',body:Object.fromEntries(new FormData(e.target))});e.target.reset();await loadAccess();}catch(err){showError(err.message);}});
 function concise(value,limit=80){const text=typeof value==='string'?value:value==null?'':JSON.stringify(value);return text.length>limit?text.slice(0,limit)+'…':text;}
 function renderUnified(){
  renderStaffWorkload();
@@ -704,15 +673,13 @@ async function loadDingTalk(){
   $('dingtalk-status').hidden=enabled;
   $('dingtalk-status').textContent=enabled?'':'钉钉登录尚未配置，请联系管理员。';
   $('dingtalk-login').disabled=!enabled;
-  $('dingtalk-binding').hidden=!info.binding_pending;
-  $('dingtalk-approval-code').textContent=info.approval_code||'';
   // 返回标记只决定失败提示；身份仍由 /api/me 及服务端会话确认。
   dingtalkInfo.login_return_hint=returnHint||dingtalkInfo.oauth_handoff==='session';
   dingtalkInfo.login_return_failure=returnFailure;
   if(result==='failed')$('login-error').textContent='钉钉授权未完成或已过期。请重试。';
   if(result==='disabled')$('login-error').textContent='钉钉登录尚未配置，请联系管理员。';
   if(result==='rate_limited')$('login-error').textContent='钉钉登录请求过于频繁，请 1 分钟后再试。';
- }catch(_error){if(sequence!==dingtalkStatusSequence)return;dingtalkInfo={enabled:false,status_unavailable:true,login_return_hint:returnHint,login_return_failure:returnFailure};$('dingtalk-status').hidden=false;$('dingtalk-status').textContent='暂时无法读取钉钉登录入口，请重试。';$('dingtalk-login').disabled=true;$('dingtalk-binding').hidden=true;if(!state.user&&!$('login-screen').hidden){state.loginLoadRetryAvailable=true;$('login-load-retry').hidden=false;}}
+ }catch(_error){if(sequence!==dingtalkStatusSequence)return;dingtalkInfo={enabled:false,status_unavailable:true,login_return_hint:returnHint,login_return_failure:returnFailure};$('dingtalk-status').hidden=false;$('dingtalk-status').textContent='暂时无法读取钉钉登录入口，请重试。';$('dingtalk-login').disabled=true;if(!state.user&&!$('login-screen').hidden){state.loginLoadRetryAvailable=true;$('login-load-retry').hidden=false;}}
  finally{clearTimeout(statusTimer);}
 }
 function startDingTalk(){
@@ -746,12 +713,8 @@ function dingtalkAutoLoginError(reason,error){
 async function workbenchLogin(){
  if(!dingtalkInfo.enabled||!/DingTalk/i.test(navigator.userAgent))return false;
  // handoff 仅由服务端校验短期 HttpOnly 票据后提供，地址栏参数不构成身份依据。
- // OAuth 已确认当前身份时继续既有会话或绑定，不能再次发起原生免登清掉它。
+ // OAuth 已确认当前身份时继续既有会话，不能再次发起原生免登清掉它。
  if(dingtalkInfo.oauth_handoff==='session')return false;
- if(dingtalkInfo.oauth_handoff==='binding'&&dingtalkInfo.binding_pending===true){
-  showLogin();$('dingtalk-binding').hidden=false;
-  $('dingtalk-auto-screen').hidden=true;$('login-error').textContent='';return true;
- }
  // 先确认当前端内身份，再读取业务数据，避免沿用上一个钉钉使用人的旧会话。
  $('login-screen').hidden=true;$('application').hidden=true;$('dingtalk-auto-screen').hidden=false;
  try{
@@ -774,10 +737,9 @@ async function workbenchLogin(){
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);
   let response;try{response=await fetch('/api/auth/dingtalk/workbench/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({nonce:challenge.nonce,code:result.code}),signal:controller.signal});}finally{clearTimeout(timer);}
   const value=await response.json();if(!response.ok)throw new Error(value.error||'钉钉识别未完成，请联系管理员。');
-  if(value.binding_pending){await loadDingTalk();showLogin();$('login-error').textContent=dingtalkInfo.approval_code?'':'未取得申请码，请重新使用钉钉登录。';return true;}
   void loadDingTalk();await load({loginIntent:'workbench'});return true;
  }catch(error){
-  showLogin();$('dingtalk-binding').hidden=true;
+  showLogin();
   $('dingtalk-login').textContent='改用钉钉授权登录';
   $('login-error').textContent=error.name==='AbortError'?dingtalkAutoLoginError('timeout').message:error.message;
   return true;
@@ -786,8 +748,7 @@ async function workbenchLogin(){
 function loginReturnEligible(){
  // 钉钉端内仍由既有workbench流程确认当前人，恢复事件不沿用端内旧身份。
  return !/DingTalk/i.test(navigator.userAgent)&&loginBootstrapComplete&&!state.user&&!state.loginLoadRunning&&document.visibilityState==='visible'&&
-  !$('login-screen').hidden&&$('application').hidden&&$('dingtalk-auto-screen').hidden&&
-  $('dingtalk-binding').hidden&&!dingtalkInfo.binding_pending;
+  !$('login-screen').hidden&&$('application').hidden&&$('dingtalk-auto-screen').hidden;
 }
 function recheckLoginOnReturn(){
  if(loginReturnProbe)return loginReturnProbe;

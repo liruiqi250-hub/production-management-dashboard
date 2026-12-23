@@ -12,8 +12,9 @@ class ItemPermissionError(PermissionError):
 def permission_profile(actor, workspace):
     office = office_policy(workspace)
     manager = actor.get('role') == 'admin' or actor.get('username') in {'liruiqi', 'zengyue'}
-    name = canonical_name(actor.get('username'), office) or canonical_name(actor.get('display_name'), office)
-    return {'manage_all': manager, 'office_name': name, 'can_write': manager or actor.get('role') == 'editor'}
+    can_write = manager or actor.get('role') == 'editor'
+    name = (canonical_name(actor.get('username'), office) or canonical_name(actor.get('display_name'), office)) if can_write else None
+    return {'manage_all': manager, 'office_name': name, 'can_write': can_write}
 
 
 def active_actor(conn, username):

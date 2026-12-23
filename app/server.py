@@ -479,12 +479,6 @@ class Handler(BaseHTTPRequestHandler):
                 if any(len(query.get(key, [])) != 1 for key in ("state", "authCode")) or "error" in query:
                     raise LoginError("授权未完成")
                 result = self.server.dingtalk.callback(query["state"][0], self.cookie_value("dino_ding_oauth"), query["authCode"][0])
-                if "pending" in result:
-                    cookies.append(f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
-                    cookies.append(f"dino_ding_binding={result['pending']}; Path=/; HttpOnly; SameSite=Strict; Max-Age=600")
-                    ticket = self.server.dingtalk.issue_oauth_handoff("binding", result["pending"])
-                    cookies.append(f"{HANDOFF_COOKIE}={ticket}; Path=/; HttpOnly; SameSite=Strict; Max-Age={HANDOFF_SECONDS}")
-                    return self.auth_redirect("/?dingtalk=bind", cookies)
                 token = result["session"]["token"]
                 cookies.extend([f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200",
                                 "dino_ding_binding=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"])
@@ -694,11 +688,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/jobs/current":
             return self.json(self.server.jobs.status())
         if path == "/api/users":
-            if user["role"] != "admin":
-                return self.json({"error": "仅李睿琪可以管理授权账号"}, 403)
-            users = self.server.store.users()
-            bound = self.server.dingtalk.bound_members()
-            return self.json({"users": [dict(member, bound=member["username"] in bound) for member in users]})
+            return self.json({"error": "已全面切换为钉钉直接登录，不再提供账号管理"}, 410)
         if path == "/api/tokens":
             if user["auth_type"] == "api":
                 return self.json({"error": "请在网页登录后管理令牌"}, 403)
@@ -1036,10 +1026,6 @@ class Handler(BaseHTTPRequestHandler):
                 except LoginError as error:
                     self.server.dingtalk.record_failure(error)
                     return self.json({"error": str(error)}, 400, headers={"Set-Cookie": cookies})
-                if "pending" in result:
-                    cookies.extend([f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-                                    f"dino_ding_binding={result['pending']}; Path=/; HttpOnly; SameSite=Strict; Max-Age=600"])
-                    return self.json({"binding_pending": True}, headers={"Set-Cookie": cookies})
                 cookies.extend([f"{COOKIE}={result['session']['token']}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200",
                                 "dino_ding_binding=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"])
                 return self.json({"binding_pending": False}, headers={"Set-Cookie": cookies})
@@ -1057,13 +1043,10 @@ class Handler(BaseHTTPRequestHandler):
                 except ArtifactsExpired as exc:
                     return self.json({"error": str(exc), "code": exc.code}, 410)
             if path == "/api/auth/dingtalk/approve" and method == "POST":
-                if user["role"] != "admin":
-                    return self.json({"error": "仅管理员可确认人员身份"}, 403)
-                self.server.dingtalk.approve_member(str(data.get("username", "")), data.get("code"), user["username"])
-                return self.json({"ok": True})
+                return self.json({"error": "已全面切换为钉钉直接登录，无需手动关联钉钉"}, 410)
             if path == "/api/jobs" and method == "POST":
                 if user["role"] != "admin":
-                    return self.json({"error": "仅李睿琪可启动整理，其他账号可查看运行结果"}, 403)
+                    return self.json({"error": "仅管理员（李睿琪、曾悦）可启动整理，其他账号可查看运行结果"}, 403)
                 if data:
                     raise ValueError("整理入口不接受自定义命令、路径或提示词")
                 return self.json(self.server.jobs.start(user["username"]), 202)
@@ -1086,7 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"ok": True}, headers={"Set-Cookie": [f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", HANDOFF_COOKIE_CLEAR]})
             if path == "/api/items" and method == "POST":
                 if user["role"] != "admin":
-                    return self.json({"error": "手工登记事项由李睿琪管理账号执行"}, 403)
+                    return self.json({"error": "手工登记事项由管理员（李睿琪、曾悦）执行"}, 403)
                 if any(not isinstance(v, (str, type(None))) for v in data.values()):
                     raise ValueError("事项字段需为文字")
                 return self.json({"item": self.server.store.add_item(data, user["username"])}, 201)
@@ -1125,14 +1108,9 @@ class Handler(BaseHTTPRequestHandler):
                 item_id = unquote(path[len("/api/items/"):])
                 return self.json({"item": self.server.store.update_item(item_id, data, user["username"])})
             if path == "/api/users" and method == "POST":
-                if user["role"] != "admin":
-                    return self.json({"error": "仅李睿琪可以新增账号"}, 403)
-                return self.json(self.server.store.create_user(str(data.get("username", "")), str(data.get("display_name", "")), str(data.get("role", "viewer")), passwordless=True, actor=user["username"]), 201)
+                return self.json({"error": "已全面切换为钉钉直接登录，不再提供账号管理"}, 410)
             if path.startswith("/api/users/") and method == "PATCH":
-                if user["role"] != "admin":
-                    return self.json({"error": "仅李睿琪可以停用账号"}, 403)
-                self.server.store.manage_user(unquote(path[len("/api/users/"):]), data, actor=user["username"])
-                return self.json({"ok": True})
+                return self.json({"error": "已全面切换为钉钉直接登录，不再提供账号管理"}, 410)
             if path == "/api/tokens" and method == "POST":
                 return self.json(self.server.store.create_api_token(user["username"], str(data.get("label", "")), int(data.get("days", 30)), dingtalk=True), 201)
             if path.startswith("/api/tokens/") and method == "PATCH":

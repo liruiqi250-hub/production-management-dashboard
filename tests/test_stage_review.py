@@ -40,10 +40,12 @@ class StageReviewTests(unittest.TestCase):
 
     def test_policy_requires_explicit_local_admin_authorization(self):
         self.assertFalse(load_policy(self.root, self.store)["enabled"])
+        self.store.create_user("zhangying", "张英", "editor", passwordless=True, actor="liruiqi")
         path = self.root / "private/context_review_policy.json"
-        path.write_text(json.dumps(POLICY), encoding="utf-8")
-        self.assertTrue(load_policy(self.root, self.store)["enabled"])
-        for changes in [{"authorized_by": "zengyue"}, {"scope": "everything"}, {"authorized_on": "invalid"}, {"enabled": "true"}]:
+        for admin_name in ("liruiqi", "zengyue"):
+            path.write_text(json.dumps({**POLICY, "authorized_by": admin_name}), encoding="utf-8")
+            self.assertTrue(load_policy(self.root, self.store)["enabled"])
+        for changes in [{"authorized_by": "zhangying"}, {"scope": "everything"}, {"authorized_on": "invalid"}, {"enabled": "true"}]:
             path.write_text(json.dumps({**POLICY, **changes}), encoding="utf-8")
             with self.assertRaises(ValueError):load_policy(self.root, self.store)
 

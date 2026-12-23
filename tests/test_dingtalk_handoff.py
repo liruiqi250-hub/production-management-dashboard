@@ -27,19 +27,30 @@ class HandoffTests(DingTalkFixture, unittest.TestCase):
         with self.store.connect() as conn:
             self.assertEqual(before, [tuple(row) for row in conn.execute("SELECT * FROM sessions ORDER BY token_hash")])
 
-    def test_binding_handoff_preserves_request_for_admin_approval(self):
-        pending = self.callback()["pending"]
-        ticket = self.ding.issue_oauth_handoff("binding", pending)
-        self.assertEqual(self.ding.consume_oauth_handoff(ticket, pending=pending), "binding")
-        self.assertTrue(self.ding.status(pending)["binding_pending"])
-        self.assertFalse(self.ding.status(username="exampleuser")["bound"])
-        self.ding.approve_member("exampleuser", self.ding.status(pending)["approval_code"], "liruiqi")
-        self.assertTrue(self.ding.status(username="exampleuser")["bound"])
+    def _insert_pending(self, pending="example-pending-token", subject="example-pending-identity"):
+        from datetime import datetime, timedelta, timezone
+        from app.dingtalk_login import digest
+
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        with self.store.connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO dingtalk_pending(token_hash, corp_id, subject_hash, expires) VALUES(?,?,?,?)",
+                (digest(pending), self.config["corp_id"], digest(subject), expires),
+            )
+        return pending
+
+    def test_oauth_handoff_signs_in_directly_without_pending_approval(self):
+        res = self.callback()
+        session = res["session"]["token"]
+        ticket = self.ding.issue_oauth_handoff("session", session)
+        self.assertEqual(self.ding.consume_oauth_handoff(ticket, session=session), "session")
+        self.assertFalse(self.ding.status()["binding_pending"])
+        self.assertEqual(res["session"]["user"]["role"], "viewer")
 
     def test_forged_malformed_cross_cookie_and_cross_kind_handoffs_are_rejected(self):
         session = self.bind()["token"]
         other_session = self.store.login("otheruser", PASSWORD)["token"]
-        pending = self.callback("example-other-identity")["pending"]
+        pending = self._insert_pending("pending-cookie-token", "example-other-identity")
         ticket = self.ding.issue_oauth_handoff("session", session)
         malformed = (None, 1, "", "v1.invalid", ticket + ".extra", "x" * 257,
                      ticket[:-1] + ("0" if ticket[-1] != "0" else "1"), ticket.replace(".session.", ".binding."))
@@ -82,7 +93,7 @@ class HandoffTests(DingTalkFixture, unittest.TestCase):
                 self.assertEqual(self.ding.consume_oauth_handoff(ticket, session=session), "")
         for change in ("DELETE FROM dingtalk_pending", "UPDATE dingtalk_pending SET expires='2000-01-01'", "UPDATE dingtalk_pending SET corp_id='other-enterprise'"):
             with self.subTest(change=change):
-                pending = self.callback("example-pending-identity")["pending"]
+                pending = self._insert_pending("pending-check-" + change[:6], "example-pending-identity")
                 ticket = self.ding.issue_oauth_handoff("binding", pending)
                 with self.store.connect() as conn:
                     conn.execute(change)
@@ -128,15 +139,14 @@ class HandoffHttpTests(DingTalkHttpTests):
         self.assertEqual(value["user"]["username"], "exampleuser")
         self.assertFalse(value["user"]["permissions"]["manage_all"])
 
-    def test_first_binding_return_survives_status_and_rejects_password_binding(self):
-        cookie, jar = self.oauth_return("example-first-binding")
-        pending = jar["dino_ding_binding"].value
+    def test_direct_oauth_viewer_return_survives_status_and_rejects_password_login(self):
+        cookie, jar = self.oauth_return("example-first-login")
+        self.assertTrue(jar["dino_session"].value.startswith("ding."))
         with patch.object(self.ding, "workbench_start") as native:
             status, _, body = self.request("GET", "/api/auth/dingtalk", cookie=cookie)
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["oauth_handoff"], "binding")
-        self.assertTrue(json.loads(body)["binding_pending"])
-        self.assertTrue(self.ding.status(pending)["binding_pending"])
+        self.assertEqual(json.loads(body)["oauth_handoff"], "session")
+        self.assertFalse(json.loads(body)["binding_pending"])
         native.assert_not_called()
         status, _, _ = self.request("POST", "/api/login", {"username": "exampleuser", "password": PASSWORD, "bind_dingtalk": True}, cookie=cookie)
         self.assertEqual(status, 410)
@@ -181,11 +191,11 @@ class HandoffHttpTests(DingTalkHttpTests):
         self.server.gateway = RemoteGateway(self.store)
         self.server.dingtalk = self.ding = DingTalkLogin(self.store, public_origin=ORIGIN)
         self.request = lambda method, path, data=None, cookie="", csrf="": GatewayHttpTests.remote(self, method, path, data, cookie)
-        cookie, jar = self.oauth_return("example-public-binding")
+        cookie, jar = self.oauth_return("example-public-login")
         self.assertTrue(jar[HANDOFF_COOKIE]["secure"])
         status, headers, body = self.request("GET", "/api/auth/dingtalk", cookie=cookie)
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["oauth_handoff"], "binding")
+        self.assertEqual(json.loads(body)["oauth_handoff"], "session")
         self.assertTrue(self.cookies(headers)[HANDOFF_COOKIE]["secure"])
 
 

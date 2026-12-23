@@ -3,7 +3,6 @@ import json
 import unittest
 from unittest.mock import patch
 from app.dingtalk_login import LoginError
-from app.store import digest
 from tests.test_dingtalk_login import DingTalkFixture, DingTalkHttpTests
 
 
@@ -20,12 +19,13 @@ class WorkbenchTests(DingTalkFixture, unittest.TestCase):
         self.assertEqual(result['user']['username'],'exampleuser')
         self.assertEqual(self.store.authenticate(result['token'])['role'],'viewer')
 
-    def test_unknown_dingtalk_user_requires_approval(self):
+    def test_unknown_dingtalk_user_logs_in_directly_as_viewer(self):
         result=self.login('unknown-example-subject')
-        self.assertIn('pending',result)
-        self.assertNotIn('session',result)
-        self.assertEqual(len(self.store.users()),4)
-        with self.assertRaises(LoginError):self.ding.approve_member('exampleuser','invalid','liruiqi')
+        self.assertIn('session',result)
+        self.assertNotIn('pending',result)
+        self.assertEqual(result['session']['user']['role'],'viewer')
+        self.assertTrue(result['session']['user']['username'].startswith('dd_'))
+        self.assertEqual(len(self.store.users()),5)
 
     def test_wrong_cookie_expiry_and_replay_do_not_exchange_code(self):
         public,cookie=self.ding.workbench_start()
@@ -59,7 +59,7 @@ class WorkbenchTests(DingTalkFixture, unittest.TestCase):
         answers=[{'access_token':'example-enterprise-token','expires_in':7200},
                  {'errcode':0,'result':{'unionid':'example-union-subject','sys':True,'sys_level':1,'name':'管理员'}}]
         with patch.object(self.ding,'_api',side_effect=answers) as api:
-            self.assertEqual(self.ding.exchange_workbench('example-native-code'),'example-union-subject')
+            self.assertEqual(self.ding.exchange_workbench('example-native-code')['subject'],'example-union-subject')
             self.assertIn('/'+self.config['corp_id']+'/token',api.call_args_list[0].args[0])
             self.assertEqual(api.call_args_list[0].args[1]['grant_type'],'client_credentials')
             self.assertIn('/topapi/v2/user/getuserinfo?',api.call_args_list[1].args[0])
@@ -93,14 +93,18 @@ class WorkbenchHttpTests(DingTalkHttpTests):
 
     def test_native_http_login_requires_origin_cookie_and_nonce(self):
         public,cookie=self.challenge();data={'nonce':public['nonce'],'code':'example-code','username':'liruiqi','corpId':'other-enterprise'}
-        with patch.object(self.ding,'exchange_workbench',return_value='example-subject') as exchange:
+        with patch.object(self.ding,'exchange_workbench',return_value={'subject':'example-subject','display_name':'同事甲','verified_name':'同事甲'}) as exchange:
             self.assertEqual(self.native_request(data,cookie,origin=False)[0],403)
             self.assertEqual(self.native_request(data)[0],400)
             exchange.assert_not_called()
             status,headers,body=self.native_request(data,cookie)
             self.assertEqual(status,200)
-            self.assertTrue(body['binding_pending'])
-            self.assertEqual(self.cookies(headers)['dino_session'].value,'')
+            self.assertFalse(body.get('binding_pending'))
+            session=self.cookies(headers)['dino_session'].value
+            self.assertTrue(session.startswith('ding.'))
+            self.assertEqual(self.cookies(headers)['dino_ding_binding'].value,'')
+            _, _, me_body = self.request('GET', '/api/me', cookie='dino_session=' + session)
+            self.assertEqual(json.loads(me_body)['user']['role'],'viewer')
             self.assertEqual(self.native_request(data,cookie)[0],400)
 
     def test_bound_native_http_session_reuses_employee_permissions(self):
@@ -114,9 +118,8 @@ class WorkbenchHttpTests(DingTalkHttpTests):
         self.assertEqual(value['user']['username'],'exampleuser')
         self.assertFalse(value['user']['permissions']['manage_all'])
 
-    def test_starting_new_native_identity_clears_older_pending_binding(self):
-        pending=self.callback('example-previous-person')['pending']
-        status,headers,_=self.request('GET','/api/auth/dingtalk/workbench/start',cookie='dino_ding_binding='+pending)
+    def test_starting_new_native_identity_clears_legacy_binding_cookie(self):
+        status,headers,_=self.request('GET','/api/auth/dingtalk/workbench/start',cookie='dino_ding_binding=legacy-cookie')
         self.assertEqual(status,200)
-        self.assertFalse(self.ding.status(pending)['binding_pending'])
+        self.assertFalse(self.ding.status()['binding_pending'])
         self.assertEqual(self.cookies(headers)['dino_ding_binding'].value,'')

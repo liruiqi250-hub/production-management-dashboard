@@ -2,6 +2,7 @@
 import json
 
 from app.dingtalk_login import DingTalkLogin
+from app.store import digest, now
 
 
 def member_session(server, username):
@@ -16,9 +17,9 @@ def member_session(server, username):
         }), "utf-8")
         server.dingtalk = ding = DingTalkLogin(server.store)
     subject = "fixture-identity-" + username
-    result = ding.finish_identity(subject)
-    if "pending" in result:
-        code = ding.status(result["pending"])["approval_code"]
-        ding.approve_member(username, code, "local-bootstrap" if username == "liruiqi" else "liruiqi")
-        result = ding.finish_identity(subject)
-    return result["session"]
+    with server.store.connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO dingtalk_identities VALUES(?,?,?,?)",
+            (ding.config["corp_id"], digest(subject), username, now()),
+        )
+    return ding.finish_identity(subject)["session"]

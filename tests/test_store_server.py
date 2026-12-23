@@ -229,10 +229,13 @@ class StoreServerTests(unittest.TestCase):
         for method, path, data in (
             ("PATCH", "/api/items/SYNTHETIC-001", {"owner": "不应写入"}),
             ("POST", "/api/items", {"title": "不应新增"}),
-            ("POST", "/api/users", {"username": "bad_user", "display_name": "不应新增", "role": "viewer"}),
         ):
             with self.subTest(path=path):
                 self.assertEqual(self.request(method, path, data, viewer)[0], 403)
+        self.assertEqual(
+            self.request("POST", "/api/users", {"username": "bad_user", "display_name": "不应新增", "role": "viewer"}, viewer)[0],
+            410,
+        )
 
     def test_csrf_origin_and_host_enforced(self):
         admin = self.login()
@@ -288,8 +291,11 @@ class StoreServerTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/items", headers={"Authorization": "Bearer " + old_token["token"]})[0], 401)
         admin = self.login()
-        self.assertEqual(self.request("PATCH", "/api/users/zengyue", {"active": False}, admin)[0], 200)
-        self.assertIsNone(self.store.login("zengyue", self.password))
+        self.assertEqual(self.request("PATCH", "/api/users/zengyue", {"active": False}, admin)[0], 410)
+        viewer_headers = self.login("test_viewer")
+        self.store.disable_user("test_viewer")
+        self.assertIsNone(self.store.login("test_viewer", self.password))
+        self.assertEqual(self.request("GET", "/api/v1/items", headers=viewer_headers)[0], 401)
 
     def test_disabled_user_session_and_tokens_immediately_denied(self):
         editor = self.login("test_editor")
@@ -303,38 +309,43 @@ class StoreServerTests(unittest.TestCase):
         editor = self.login("test_editor")
         original_token = self.token(editor)
         original_bearer = {"Authorization": "Bearer " + original_token["token"]}
-        for actor in (editor, self.login("zengyue"), original_bearer):
-            self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"role": "viewer"}, actor)[0], 403)
-        self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"active": False}, admin)[0], 200)
+        for actor in (editor, self.login("zengyue"), admin):
+            self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"role": "viewer"}, actor)[0], 410)
+        self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"role": "viewer"}, original_bearer)[0], 403)
+        self.store.manage_user("test_editor", {"active": False})
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/items", headers=original_bearer)[0], 401)
         self.assertEqual(self.request("POST", "/api/login", {"username": "test_editor", "password": self.password})[0], 410)
-        self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"active": True}, admin)[0], 200)
+        self.store.manage_user("test_editor", {"active": True})
         # 重新启用不能复活原登录或原令牌。
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/items", headers=original_bearer)[0], 401)
         editor = self.login("test_editor")
         self.assertEqual(self.request("PATCH", "/api/items/SYNTHETIC-001", {"status": "处理中"}, editor)[0], 200)
         editor_token = self.token(editor)
-        self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"role": "viewer"}, admin)[0], 200)
+        self.store.manage_user("test_editor", {"role": "viewer"})
         self.assertEqual(self.request("GET", "/api/v1/items", headers=editor)[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/items", headers={"Authorization": "Bearer " + editor_token["token"]})[0], 401)
         viewer = self.login("test_editor")
         self.assertEqual(self.request("GET", "/api/v1/items", headers=viewer)[0], 200)
         self.assertEqual(self.request("PATCH", "/api/items/SYNTHETIC-001", {"status": "待处理"}, viewer)[0], 403)
-        self.assertEqual(self.request("PATCH", "/api/users/test_editor", {"role": "editor"}, admin)[0], 200)
+        self.store.manage_user("test_editor", {"role": "editor"})
         self.assertEqual(self.request("GET", "/api/v1/items", headers=viewer)[0], 401)
         self.assertEqual(self.request("PATCH", "/api/items/SYNTHETIC-001", {"status": "待处理"}, self.login("test_editor"))[0], 200)
         for changes in ({"role": "admin"}, {"active": "false"}):
-            self.assertEqual(self.request("PATCH", "/api/users/test_editor", changes, admin)[0], 400)
-        self.assertEqual(self.request("PATCH", "/api/users/liruiqi", {"active": False}, admin)[0], 400)
+            with self.assertRaises(ValueError):
+                self.store.manage_user("test_editor", changes)
+        for protected in ("liruiqi", "zengyue"):
+            with self.assertRaises(ValueError):
+                self.store.manage_user(protected, {"active": False})
         self.assertEqual(self.request("GET", "/api/v1/items", headers=admin)[0], 200)
 
     def test_admin_creates_member_without_password_or_reset(self):
         admin = self.login()
-        status, body, _ = self.request("POST", "/api/users", {"username":"newstaff","display_name":"测试人员","role":"viewer"}, admin)
-        self.assertEqual(status, 201)
-        self.assertNotIn("initial_password", json.loads(body))
+        status, _, _ = self.request("POST", "/api/users", {"username":"newstaff","display_name":"测试人员","role":"viewer"}, admin)
+        self.assertEqual(status, 410)
+        created = self.store.create_user("newstaff", "测试人员", "viewer", passwordless=True, actor="liruiqi")
+        self.assertNotIn("initial_password", created)
         self.assertEqual(self.request("POST", "/api/users/newstaff/reset-password", {}, admin)[0], 404)
         self.assertEqual(self.request("POST", "/api/password", {}, admin)[0], 404)
 

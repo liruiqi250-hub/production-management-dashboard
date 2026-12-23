@@ -3,7 +3,6 @@ import http.client
 import io
 from http.cookies import SimpleCookie
 import json
-from pathlib import Path
 import tempfile
 import threading
 import unittest
@@ -43,9 +42,13 @@ class DingTalkFixture:
             return self.ding.callback(state, cookie, "example-auth-code")
 
     def bind(self, username="exampleuser", subject="example-union-subject"):
-        pending = self.callback(subject)["pending"]
-        code = self.ding.status(pending)["approval_code"]
-        self.ding.approve_member(username, code, "local-bootstrap" if username == "liruiqi" else "liruiqi")
+        from app.dingtalk_login import digest, now
+
+        with self.store.connect() as conn:
+            conn.execute(
+                "INSERT INTO dingtalk_identities VALUES(?,?,?,?)",
+                (self.config["corp_id"], digest(subject), username, now()),
+            )
         return self.callback(subject)["session"]
 
 
@@ -119,14 +122,15 @@ class DingTalkTests(DingTalkFixture, unittest.TestCase):
                     self.ding.callback(state, cookie, "example-code")
             self.assertEqual(exchange.call_count, 1)
 
-    def test_unknown_identity_requires_admin_approval_no_auto_account(self):
+    def test_unknown_identity_auto_registers_readonly_viewer_without_pending(self):
         result = self.callback()
-        self.assertIn("pending", result)
-        self.assertNotIn("session", result)
-        self.assertTrue(self.ding.status(result["pending"])["binding_pending"])
-        self.assertEqual(len(self.store.users()), 4)
-        with self.assertRaises(LoginError):
-            self.ding.approve_member("exampleuser", "invalid", "liruiqi")
+        self.assertIn("session", result)
+        self.assertNotIn("pending", result)
+        self.assertFalse(self.ding.status()["binding_pending"])
+        user = result["session"]["user"]
+        self.assertEqual(user["role"], "viewer")
+        self.assertTrue(user["username"].startswith("dd_"))
+        self.assertEqual(len(self.store.users()), 5)
         self.assertFalse(self.ding.status(username="exampleuser")["bound"])
 
     def test_bound_login_keeps_current_role_and_office_scope(self):
@@ -150,41 +154,42 @@ class DingTalkTests(DingTalkFixture, unittest.TestCase):
 
     def test_subject_or_account_conflict_preserves_original_binding(self):
         self.bind()
+        viewer = self.callback("another-subject")["session"]["user"]
+        self.assertEqual(viewer["role"], "viewer")
+        self.assertNotEqual(viewer["username"], "exampleuser")
         with self.assertRaises(LoginError):
-            self.bind("exampleuser", "another-subject")
+            self.ding.bind_admin("exampleuser", viewer["username"])
         # 同一钉钉已经绑定时直接登录原账号，不会进入重新绑定步骤。
         self.assertEqual(self.callback()["session"]["user"]["username"], "exampleuser")
         with self.store.connect() as conn:
-            rows = conn.execute("SELECT username FROM dingtalk_identities").fetchall()
-        self.assertEqual([row[0] for row in rows], ["exampleuser"])
+            rows = {row[0] for row in conn.execute("SELECT username FROM dingtalk_identities").fetchall()}
+        self.assertEqual(rows, {"exampleuser", viewer["username"]})
 
-    def test_pending_is_single_use_and_unbind_revokes_sessions(self):
-        pending = self.callback()["pending"]
+    def test_unbind_revokes_sessions_and_subsequent_oauth_creates_viewer(self):
         login = self.store.login("exampleuser", PASSWORD)
-        code = self.ding.status(pending)["approval_code"]
-        self.ding.approve_member("exampleuser", code, "liruiqi")
-        with self.assertRaises(LoginError):
-            self.ding.approve_member("otheruser", code, "liruiqi")
-        sso = self.callback()["session"]
+        sso = self.bind()
         self.ding.unbind("exampleuser")
         self.assertIsNone(self.store.authenticate(login["token"]))
         self.assertIsNone(self.store.authenticate(sso["token"]))
-        self.assertIn("pending", self.callback())
+        next_login = self.callback()["session"]
+        self.assertEqual(next_login["user"]["role"], "viewer")
+        self.assertTrue(next_login["user"]["username"].startswith("dd_"))
 
-    def test_approval_rejects_expired_request_inactive_person_and_admin_reassignment(self):
-        pending = self.callback("first-identity")["pending"]
-        code = self.ding.status(pending)["approval_code"]
+    def test_bind_admin_cli_helper_and_inactive_guard(self):
+        viewer = self.callback("first-identity")["session"]["user"]
         with self.assertRaises(LoginError):
-            self.ding.approve_member("liruiqi", code, "liruiqi")
-        self.store.disable_user("otheruser")
+            self.ding.bind_admin("exampleuser", viewer["username"])
+        self.ding.bind_admin("zengyue", viewer["username"])
+        self.assertEqual(self.ding.bound_members(), {"zengyue"})
+        admin_session = self.callback("first-identity")["session"]
+        self.assertEqual(admin_session["user"]["username"], "zengyue")
+        self.assertEqual(admin_session["user"]["role"], "admin")
         with self.assertRaises(LoginError):
-            self.ding.approve_member("otheruser", code, "liruiqi")
-        with self.store.connect() as conn:
-            conn.execute("UPDATE dingtalk_pending SET expires='2000-01-01'")
+            self.ding.bind_admin("zengyue", viewer["username"])
+        self.bind("exampleuser", "bound-editor-subject")
+        self.store.disable_user("exampleuser")
         with self.assertRaises(LoginError):
-            self.ding.approve_member("exampleuser", code, "liruiqi")
-        self.assertEqual(self.ding.bound_members(), set())
-        self.assertFalse(self.ding.status(pending)["binding_pending"])
+            self.callback("bound-editor-subject")
 
     def test_exchange_checks_enterprise_and_discards_non_identity_fields(self):
         with patch.object(self.ding, "_api", return_value={"corpId": "othercorp", "accessToken": "example-token"}) as api:
@@ -193,7 +198,10 @@ class DingTalkTests(DingTalkFixture, unittest.TestCase):
             self.assertEqual(api.call_count, 1)
         with patch.object(self.ding, "_api", side_effect=[{"corpId": self.config["corp_id"], "accessToken": "example-token"},
                          {"unionId": "example-subject", "nick": "管理员", "mobile": "example-mobile"}]) as api:
-            self.assertEqual(self.ding.exchange("example-code"), "example-subject")
+            self.assertEqual(
+                self.ding.exchange("example-code"),
+                {"subject": "example-subject", "display_name": "管理员", "verified_name": ""},
+            )
             self.assertEqual(api.call_args.args[0], "https://api.dingtalk.com/v1.0/contact/users/me")
 
 
@@ -227,33 +235,48 @@ class DingTalkHttpTests(DingTalkFixture, unittest.TestCase):
                 jar.load(value)
         return jar
 
-    def test_http_first_bind_then_sso_and_session_permissions(self):
+    def test_http_direct_oauth_login_and_retired_binding_routes(self):
         status, headers, _ = self.request("GET", "/auth/dingtalk/start")
         self.assertEqual(status, 303)
         location = dict(headers)["Location"]
         state = parse_qs(urlsplit(location).query)["state"][0]
         cookie = self.cookies(headers)["dino_ding_oauth"].value
         self.assertIn("SameSite=Lax", str(headers))
-        with patch.object(self.ding, "exchange", return_value="example-subject"):
-            status, headers, _ = self.request("GET", f"/auth/dingtalk/callback?state={state}&authCode=example-code",
-                                              cookie="dino_ding_oauth=" + cookie)
-        pending = self.cookies(headers)["dino_ding_binding"].value
-        self.assertEqual(dict(headers)["Location"], "/?dingtalk=bind")
-        status, headers, _ = self.request("POST", "/api/login", {"username": "exampleuser", "password": PASSWORD, "bind_dingtalk": True},
-                                          cookie="dino_ding_binding=" + pending)
+        with patch.object(
+            self.ding,
+            "exchange",
+            return_value={"subject": "example-subject", "display_name": "同事甲", "verified_name": ""},
+        ):
+            status, headers, _ = self.request(
+                "GET",
+                f"/auth/dingtalk/callback?state={state}&authCode=example-code",
+                cookie="dino_ding_oauth=" + cookie,
+            )
+        self.assertEqual(status, 303)
+        self.assertEqual(dict(headers)["Location"], "/?dingtalk=ok")
+        jar = self.cookies(headers)
+        self.assertEqual(jar["dino_ding_binding"].value, "")
+        viewer_token = jar["dino_session"].value
+        self.assertTrue(viewer_token.startswith("ding."))
+        status, _, body = self.request("GET", "/api/me", cookie="dino_session=" + viewer_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["user"]["role"], "viewer")
+        self.assertFalse(json.loads(body)["user"]["permissions"]["manage_all"])
+
+        status, _, _ = self.request("POST", "/api/login", {"username": "exampleuser", "password": PASSWORD})
         self.assertEqual(status, 410)
-        self.assertNotIn("dino_session", self.cookies(headers))
-        payload = {"username": "exampleuser", "code": self.ding.status(pending)["approval_code"]}
+        payload = {"username": "exampleuser", "code": "0" * 12}
         self.assertEqual(self.request("POST", "/api/auth/dingtalk/approve", payload)[0], 401)
         other = self.bind("otheruser", "other-subject")
-        self.assertEqual(self.request("POST", "/api/auth/dingtalk/approve", payload,
-                                      cookie="dino_session=" + other["token"], csrf=other["csrf"])[0], 403)
+        self.assertEqual(
+            self.request("POST", "/api/auth/dingtalk/approve", payload, cookie="dino_session=" + other["token"], csrf=other["csrf"])[0],
+            410,
+        )
         admin = self.bind("liruiqi", "admin-subject")
         auth = {"cookie": "dino_session=" + admin["token"], "csrf": admin["csrf"]}
-        self.assertEqual(self.request("POST", "/api/auth/dingtalk/approve", payload, **auth)[0], 200)
-        self.assertEqual(self.request("POST", "/api/auth/dingtalk/approve", payload, **auth)[0], 400)
-        session = self.callback("example-subject")["session"]["token"]
-        status, _, body = self.request("GET", "/api/me", cookie="dino_session=" + session)
+        self.assertEqual(self.request("POST", "/api/auth/dingtalk/approve", payload, **auth)[0], 410)
+        editor = self.bind("exampleuser", "bound-editor-subject")
+        status, _, body = self.request("GET", "/api/me", cookie="dino_session=" + editor["token"])
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["user"]["role"], "editor")
         self.assertFalse(json.loads(body)["user"]["permissions"]["manage_all"])

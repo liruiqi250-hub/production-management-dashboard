@@ -335,22 +335,25 @@ test('原生识别已经成功但业务载入失败时保持资料错误，不�
   assert.match(h.element('global-error').textContent,/L02/);assert.equal(h.state.user.username,'synthetic');
 });
 
-test('首次原生绑定仍保留实际确认表单，重置不提前读取业务或自动绑定', async () => {
+test('原生免登识别同事身份后直接加载业务，不显示旧绑定表单', async () => {
   const h = harness(); await h.auth(); const pending = h.context.workbenchLogin();
   await h.reply('/api/auth/dingtalk/workbench/start', { corpId: 'synthetic-corp', nonce: 'synthetic-nonce' });
-  await h.reply('/api/auth/dingtalk/workbench/login', { binding_pending: true });
-  await h.reply('/api/auth/dingtalk', { enabled: true, binding_pending: true, login_url: '/auth/dingtalk/start' }); await pending;
-  assert.equal(h.element('login-screen').hidden, false); assert.equal(h.element('dingtalk-binding').hidden, false);
-  assert.equal(h.element('dingtalk-bind-confirm').checked, false); assert.equal(h.element('login-load-retry').hidden, true);
-  assert.equal(h.state.user, null); assert.equal(h.calls.some(call => call.url === '/api/me' || call.url === '/api/login'), false);
+  await h.reply('/api/auth/dingtalk/workbench/login', { binding_pending: false });
+  await h.reply('/api/auth/dingtalk', { enabled: true, binding_pending: false, login_url: '/auth/dingtalk/start' });
+  await h.reply('/api/me', me('synthetic')); await h.reply('/api/dashboard', snapshot('synthetic'));
+  await h.reply('/api/production', production('synthetic')); await pending;
+  assert.equal(h.element('application').hidden, false); assert.equal(h.element('login-screen').hidden, true);
+  assert.equal(h.state.user.username, 'synthetic');
 });
 
-test('OAuth首次绑定交接仍停在本人勾选表单，未因新增load重试绕过确认', async () => {
-  const h = harness(); await h.auth({ oauth_handoff: 'binding', binding_pending: true });
-  assert.equal(await h.context.workbenchLogin(), true);
-  assert.equal(h.element('login-screen').hidden, false); assert.equal(h.element('dingtalk-binding').hidden, false);
-  assert.equal(h.element('dingtalk-bind-confirm').checked, false); assert.equal(h.element('login-error').textContent, '');
-  assert.equal(h.element('login-load-retry').hidden, true); assert.deepEqual(h.calls.map(call => call.url), ['/api/auth/dingtalk']);
+test('OAuth会话交接直接载入已认证用户，无需绑定表单', async () => {
+  const h = harness({ search: '?dingtalk=ok' });
+  const boot = h.boot();
+  await h.reply('/api/auth/dingtalk', { enabled: true, oauth_handoff: 'session', binding_pending: false, login_url: '/auth/dingtalk/start' });
+  await h.finish(boot);
+  assert.equal(h.element('application').hidden, false); assert.equal(h.element('login-screen').hidden, true);
+  assert.equal(h.state.user.username, 'synthetic');
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/auth/dingtalk', '/api/me', '/api/dashboard', '/api/production']);
 });
 
 test('真实showLogin复位重试与本轮加载提示，清除私有结果并保留原登录表单', () => {
@@ -382,18 +385,18 @@ for (const duringJson of [false, true]) {
     if (duringJson) { statusRequest.settled = true; statusRequest.resolve({ ok: true, json: () => body.promise }); await flush(); }
     await h.timeout(15000); await h.finish(boot);
     assert.equal(h.state.user.username, 'synthetic'); assert.equal(h.element('application').hidden, false); assert.equal(h.element('login-screen').hidden, true);
-    if (duringJson) body.resolve({ enabled: true, binding_pending: true, oauth_handoff: 'binding' });
-    else { statusRequest.settled = true; statusRequest.resolve(response({ enabled: true, binding_pending: true, oauth_handoff: 'binding' })); }
+    if (duringJson) body.resolve({ enabled: true, binding_pending: false, oauth_handoff: 'session' });
+    else { statusRequest.settled = true; statusRequest.resolve(response({ enabled: true, binding_pending: false, oauth_handoff: 'session' })); }
     await flush();
     assert.equal(h.authInfo().enabled, false); assert.equal(h.element('application').hidden, false); assert.equal(h.element('login-screen').hidden, true);
-    assert.equal(h.element('dingtalk-login').disabled, true); assert.equal(h.element('dingtalk-binding').hidden, true);
+    assert.equal(h.element('dingtalk-login').disabled, true);
   });
 }
 
 test('从已打开的旧账号刷新进入新人时，认证回包立即清空旧业务及权限，然后分区显示',async()=>{
  const h=harness({open:true}), task=h.load();await h.reply('/api/me',me('new-account'));
  assert.equal(h.state.user.username,'new-account');assert.equal(h.state.snapshot,null);assert.equal(h.state.production,null);
- assert.equal(h.element('application').hidden,false);assert.equal(h.element('user-management').hidden,true);
+ assert.equal(h.element('application').hidden,false);assert.equal(h.element('login-screen').hidden,true);
  await h.reply('/api/production',production('new-account'));
  assert.equal(h.state.snapshot,null);assert.equal(h.state.production.marker,'new-account');assert.equal(h.renders.length,0);
  await h.reply('/api/dashboard',snapshot('new-account'));assert.equal(await task,true);assert.equal(h.renders[0].snapshot.marker,'new-account');

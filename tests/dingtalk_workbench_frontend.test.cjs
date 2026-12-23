@@ -104,8 +104,6 @@ function assertFallback(value) {
   assert.equal(value.element('login-screen').hidden, false);
   assert.equal(value.element('application').hidden, true);
   assert.equal(value.element('dingtalk-auto-screen').hidden, true);
-  assert.equal(value.element('dingtalk-binding').hidden, true);
-  assert.equal(value.element('dingtalk-bind-confirm').checked, false);
   assert.equal(value.submit.textContent, '登录看板');
   assert.equal(value.element('dingtalk-login').textContent, '改用钉钉授权登录');
   assert.match(value.element('login-error').textContent, /改用钉钉授权登录/);
@@ -136,14 +134,9 @@ test('服务端确认 OAuth 会话后启动只加载现有认证，不重新创�
   assert.equal(value.calls.filter(call => call.path.includes('/workbench/')).length, 0);
 });
 
-test('服务端确认 OAuth 待绑定后停在申请码页面，不自动绑定或加载业务', async () => {
-  const value = harness({ info: { oauth_handoff: 'binding', binding_pending: true, approval_code:'ABCD12345678' }, sdk: 'reject' }); await value.boot();
-  assert.equal(value.nativeCount, 0); assert.equal(value.loadCount, 0); assert.equal(value.showLoginCount, 1);
-  assert.equal(value.element('dingtalk-binding').hidden, false);
-  assert.equal(value.element('dingtalk-bind-confirm').checked, false);
-  assert.equal(value.element('dingtalk-auto-screen').hidden, true);
-  assert.equal(value.element('dingtalk-approval-code').textContent, 'ABCD12345678');
-  assert.equal(value.element('login-error').textContent, '', '授权成功的绑定提示不能显示为红色错误');
+test('服务端未绑定历史字段也不会停留绑定页，原生端内直接识别身份加载业务', async () => {
+  const value = harness({ info: { oauth_handoff: 'session', binding_pending: false }, sdk: 'reject' }); await value.boot();
+  assert.equal(value.nativeCount, 0); assert.equal(value.loadCount, 1); assert.equal(value.showLoginCount, 0);
   assert.equal(value.calls.filter(call => call.path.includes('/workbench/')).length, 0);
 });
 
@@ -158,12 +151,10 @@ test('无可信 handoff 时已有待绑定标记仍先确认端内当前人身�
   assert.equal(value.nativeCount, 1); assert.equal(value.loadCount, 1);
 });
 
-test('原生免登首次待绑定时仍由显示钉钉申请码，不自动加载业务', async () => {
-  const value = harness({ info: { binding_pending: true, approval_code:'ABCD12345678' }, nativeBinding: true }); await value.ready(); await value.run();
-  assert.equal(value.nativeCount, 1); assert.equal(value.loadCount, 0); assert.equal(value.showLoginCount, 1);
-  assert.equal(value.element('dingtalk-binding').hidden, false);
-  assert.equal(value.element('dingtalk-bind-confirm').checked, false);
-  assert.equal(value.element('dingtalk-approval-code').textContent, 'ABCD12345678');
+test('原生免登返回后直接进入看板加载业务，不显示申请码或绑定框', async () => {
+  const value = harness({ info: { binding_pending: false } }); await value.ready(); await value.run();
+  assert.equal(value.nativeCount, 1); assert.equal(value.loadCount, 1); assert.equal(value.showLoginCount, 0);
+  assert.equal(value.element('dingtalk-auto-screen').hidden, true);
 });
 
 test('原生 SDK 拒绝后显示受控诊断与授权重试，原生详细信息不进入界面', async () => {
